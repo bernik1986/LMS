@@ -196,6 +196,20 @@ test("manager requests stay private and require explicit, idempotent administrat
   assert.equal((await app.postForm(adminPath, conflict, adminCookie)).response.status, 409);
   assert.equal(app.readDb().assignments.length, completed.assignments.length);
   assert.ok(app.readDb().trainingRequests[0].crew.every(person => !person.approvedAt));
+
+  const remove = { ...await reviewFields(requestId), decision: "delete" };
+  assert.equal((await app.postForm(adminPath, remove, cookie)).response.status, 403);
+  assert.equal((await app.postForm(adminPath, { ...decision, decision: "delete" }, adminCookie)).response.status, 409);
+  assert.equal((await app.postForm(adminPath, remove, adminCookie)).response.status, 303);
+  const remaining = app.readDb();
+  assert.deepEqual(remaining.trainingRequests.map(item => item.id), [conflictId]);
+  assert.equal(remaining.users.length, completed.users.length);
+  assert.equal(remaining.assignments.length, completed.assignments.length);
+  assert.equal((await app.request(sam.photoUrl, { headers: { cookie: adminCookie } })).response.status, 200);
+  assert.equal((await app.request(alex.photoUrl, { headers: { cookie: adminCookie } })).response.status, 404);
+  assert.equal((await app.postForm(adminPath, { ...conflict, decision: "delete" }, adminCookie)).response.status, 303);
+  assert.equal(app.readDb().trainingRequests.length, 0);
+  assert.doesNotMatch((await app.request("/manager", { headers: { cookie } })).text, /Sam Jones/);
 });
 
 test("instructors can manage student records and assignments, but every destructive or administrative action is denied", async () => {

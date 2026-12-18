@@ -5087,6 +5087,31 @@ function assignTrainingCourse(student, course, admin) {
   queueCourseAssignmentNotification(student, course, assignment);
 }
 
+async function deleteTrainingRequest(request, response) {
+  db.trainingRequests = db.trainingRequests.filter(item => item.id !== request.id);
+  const reviewLink = "/admin/training-requests?id=" + request.id;
+  db.notifications = db.notifications.filter(note =>
+    note.type !== "training_request" || !note.payload?.endsWith(reviewLink)
+  );
+  saveDb(db);
+  await saveQueue;
+  if (lastSaveError) throw lastSaveError;
+
+  const retained = new Set(db.users.map(user => user.photoUrl));
+  for (const other of db.trainingRequests) {
+    for (const person of other.crew) retained.add(person.photoUrl);
+  }
+  for (const certificate of [...db.certificates, ...(db.standaloneCertificates ?? [])]) {
+    for (const path of certificateUploadPaths(certificate)) retained.add(path);
+  }
+  for (const person of request.crew) {
+    if (person.photoUrl?.startsWith(`/uploads/${person.id}-`) && !retained.has(person.photoUrl)) {
+      deleteUploadFile(normalizeUploadPath(person.photoUrl));
+    }
+  }
+  redirect(response, "/admin/training-requests?deleted=1");
+}
+
 async function reviewTrainingRequest(admin, form, response) {
   const request = db.trainingRequests?.find(item => item.id === form.get("requestId"));
   const fail = message => requestError(response, admin, message);
@@ -5094,6 +5119,7 @@ async function reviewTrainingRequest(admin, form, response) {
     return fail("This request has changed. Reload it to see the latest decisions.");
   }
   const action = form.get("decision");
+  if (action === "delete") return deleteTrainingRequest(request, response);
   const pending = request.crew.filter(person => !person.approvedAt);
   const selected = pending.filter(person => action === "all" || action === person.id);
   if (!pending.length || (action !== "save" && !selected.length)) return fail("Choose a pending seafarer.");
@@ -5293,18 +5319,31 @@ function trainingReviewCard(person) {
   </article>`;
 }
 
+function deleteTrainingForm(request) {
+  return `<form method="post" action="/admin/training-requests"
+    data-confirm="Permanently delete this entire request for ${request.crew.length} seafarer(s) from both panels? Approved accounts and course assignments will be kept.">
+    <input type="hidden" name="requestId" value="${escapeHtml(request.id)}">
+    <input type="hidden" name="version" value="${hashSecret(JSON.stringify(request.crew))}">
+    <button class="small-button danger" name="decision" value="delete">Delete entire request</button>
+  </form>`;
+}
+
 function trainingReviewPage(admin, params) {
   const requests = db.trainingRequests ?? [];
   const selected = requests.find(item => item.id === params.get("id"));
   if (!selected) {
     return adminShell(admin, "Training requests", `<section class="section stack">
       <h1>Training requests</h1>
+      ${params.get("deleted") === "1" ? '<div class="notice" role="status">Training request deleted.</div>' : ""}
       ${requests.map(item => {
         const pending = item.crew.filter(person => !person.approvedAt).length;
         return `<article class="panel stack">
           <strong>${escapeHtml(displayUserName(userById(item.managerId)))} · ${formatDate(item.createdAt)} · ${pending ? pending + " pending" : "Approved"}</strong>
           <p>${item.crew.map(person => escapeHtml(displayUserName(person))).join(", ")}</p>
-          <a class="small-button primary" href="/admin/training-requests?id=${item.id}">Review request</a>
+          <div class="table-actions">
+            <a class="small-button primary" href="/admin/training-requests?id=${item.id}">Review request</a>
+            ${deleteTrainingForm(item)}
+          </div>
         </article>`;
       }).join("") || '<p class="muted">No requests yet.</p>'}
     </section>`);
@@ -5325,6 +5364,7 @@ function trainingReviewPage(admin, params) {
         <button class="button" name="decision" value="all" ${pending.some(person => trainingAccount(person).blocked) ? "disabled" : ""}>Approve all pending (${pending.length})</button>
       </div>` : ""}
     </form>
+    ${deleteTrainingForm(selected)}
     ${trainingEditorTools()}
   </section>`);
 }
