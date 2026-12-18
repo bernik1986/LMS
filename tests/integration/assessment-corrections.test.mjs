@@ -97,3 +97,78 @@ test("an obsolete assessment page is rejected without consuming an attempt or re
     assert.equal(attempt.source.questionSnapshots.length, 2);
   } finally { await app.stop(); }
 });
+
+test("editing and deleting questions preserves reports for current and legacy attempts", async () => {
+  const seedServer = await startTestServer({ inProcess: true, smtp: false });
+  let seed;
+  try {
+    seed = seedServer.readDb();
+  } finally {
+    await seedServer.stop();
+  }
+  const course = seed.courses.find((item) => item.id === "course_maritime_safety");
+  const assignment = seed.assignments.find((item) => item.id === "assign_demo");
+  const [question] = course.test.questions;
+  const snapshots = structuredClone(course.test.questions);
+  snapshots[0].questionText = "An older assessment question";
+  snapshots[0].options[0].optionText = "An older selected answer";
+  const finishedAt = "2026-10-10T12:00:00.000Z";
+  const attempts = [
+    { id: "history_legacy", attemptNumber: 1 },
+    { id: "history_snapshot", attemptNumber: 2, source: { questionSnapshots: snapshots } }
+  ].map((attempt) => ({
+    ...attempt,
+    assignmentId: assignment.id,
+    userId: assignment.userId,
+    testId: course.test.id,
+    startedAt: finishedAt,
+    finishedAt,
+    scorePercent: 50,
+    status: "failed",
+    answers: [{ questionId: question.id, selectedOptionId: question.options[0].id, isCorrect: false }]
+  }));
+  seed.testAttempts = attempts;
+
+  const app = await startTestServer({ inProcess: true, smtp: false, seedDb: seed });
+  try {
+    const cookie = await app.login("admin@example.com", "Admin123!");
+    const coursePath = `/admin/courses/${course.id}`;
+    const reportPath = `/admin/tests?courseId=${course.id}`;
+    const profilePath = `/admin/users/${assignment.userId}`;
+    await app.cacheCsrf(coursePath, cookie);
+    async function readReport(url, section = "") {
+      const { response, text } = await app.request(url, { headers: { cookie } });
+      assert.equal(response.status, 200);
+      return (section ? text.split(section)[1] : text).match(/<tbody>([\s\S]*?)<\/tbody>/)[1];
+    }
+    const before = await readReport(reportPath);
+    const profileBefore = await readReport(profilePath, "<h2>Test attempts</h2>");
+    assert.ok(before.includes(question.questionText));
+    assert.ok(before.includes("An older assessment question"));
+    assert.ok(before.includes("An older selected answer"));
+
+    const questionPath = `${coursePath}/test/questions/${question.id}`;
+    const edited = await app.postForm(`${questionPath}/update`, {
+      questionText: "A replacement question",
+      option1: "A replacement selected answer",
+      option2: "A replacement key",
+      correct: "2"
+    }, cookie);
+    assert.equal(edited.response.status, 303);
+    assert.equal(await readReport(reportPath), before);
+    const deleted = await app.postForm(`${questionPath}/delete`, {}, cookie);
+    assert.equal(deleted.response.status, 303);
+    assert.equal(await readReport(reportPath), before);
+    assert.equal(await readReport(profilePath, "<h2>Test attempts</h2>"), profileBefore);
+    const persisted = app.readDb().testAttempts;
+    for (const attempt of attempts) {
+      const actual = persisted.find((item) => item.id === attempt.id);
+      assert.deepEqual(actual.answers, attempt.answers);
+      assert.equal(actual.scorePercent, attempt.scorePercent);
+      assert.equal(actual.status, attempt.status);
+    }
+    assert.equal(persisted.find((attempt) => attempt.id === "history_legacy").source.reportQuestionSnapshots[0].questionText, question.questionText);
+  } finally {
+    await app.stop();
+  }
+});

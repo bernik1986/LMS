@@ -5641,10 +5641,38 @@ function assignmentAdminActions(assignment, returnTo) {
   </div>`;
 }
 
+function attemptReportQuestions(attempt, test) {
+  const saved = attempt.source?.reportQuestionSnapshots ?? attempt.source?.questionSnapshots;
+  const current = test?.questions ?? [];
+  if (!saved) return current;
+
+  const corrections = new Map((attempt.answers ?? [])
+    .filter((answer) => answer.assessmentCorrection?.version && !answer.assessmentCorrection.excluded)
+    .map((answer) => [answer.questionId, answer.assessmentCorrection.version]));
+  if (!corrections.size) return saved;
+
+  // An intentional regrade can supply a corrected key for the original question.
+  const corrected = new Map(current
+    .filter((question) => corrections.has(question.id) && corrections.get(question.id) === question.source?.assessmentRevision)
+    .map((question) => [question.id, question]));
+  return corrected.size ? saved.map((question) => corrected.get(question.id) ?? question) : saved;
+}
+
+function preserveAttemptReportsBeforeQuestionEdit(test) {
+  for (const attempt of db.testAttempts) {
+    if (attempt.testId !== test.id) continue;
+    const saved = attempt.source?.reportQuestionSnapshots ?? attempt.source?.questionSnapshots;
+    const displayed = attemptReportQuestions(attempt, test);
+    if (displayed !== saved) {
+      attempt.source = { ...attempt.source, reportQuestionSnapshots: cloneDb(displayed) };
+    }
+  }
+}
+
 function attemptWrongAnswersHtml(attempt) {
   const assignment = db.assignments.find((item) => item.id === attempt.assignmentId);
   const course = assignment ? courseById(assignment.courseId) : null;
-  const questions = new Map((course?.test?.questions ?? []).map((question) => [question.id, question]));
+  const questions = new Map(attemptReportQuestions(attempt, course?.test).map((question) => [question.id, question]));
   const wrongAnswers = (attempt.answers ?? []).filter((answer) => !answer.isCorrect && !answer.assessmentCorrection?.excluded);
   const excludedCount = (attempt.answers ?? []).filter((answer) => answer.assessmentCorrection?.excluded).length;
   const correctionNotice = excludedCount ? `<p class="muted">${excludedCount} question(s) excluded after assessment review.</p>` : "";
@@ -9840,6 +9868,7 @@ async function handlePost(request, response, pathname, user) {
       const course = courseById(questionUpdateMatch[1]);
       const question = course?.test?.questions.find((item) => item.id === questionUpdateMatch[2]);
       if (question) {
+        preserveAttemptReportsBeforeQuestionEdit(course.test);
         question.questionText = form.get("questionText")?.toString().trim() || question.questionText;
         question.sortOrder = Number(form.get("sortOrder") ?? question.sortOrder) || question.sortOrder;
         const options = parseQuestionOptions(form);
@@ -9857,7 +9886,8 @@ async function handlePost(request, response, pathname, user) {
     const questionDeleteMatch = pathname.match(/^\/admin\/courses\/([^/]+)\/test\/questions\/([^/]+)\/delete$/);
     if (questionDeleteMatch) {
       const course = courseById(questionDeleteMatch[1]);
-      if (course?.test) {
+      if (course?.test?.questions.some((question) => question.id === questionDeleteMatch[2])) {
+        preserveAttemptReportsBeforeQuestionEdit(course.test);
         course.test.questions = course.test.questions.filter((question) => question.id !== questionDeleteMatch[2]);
         if (!isTestValid(course.test)) course.test.status = "inactive";
       }
