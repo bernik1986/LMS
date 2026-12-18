@@ -5796,6 +5796,16 @@ function adminApplications(user, searchParams = new URLSearchParams()) {
 function adminPasswordControlsScript() {
   return `<script nonce="{{CSP_NONCE}}">
     (() => {
+      const manualDelivery = document.querySelector("[data-manager-delivery]");
+      if (manualDelivery) {
+        const role = manualDelivery.closest("form").querySelector("select[name=role]");
+        const updateDelivery = () => {
+          manualDelivery.hidden = role.value !== "manager";
+          if (manualDelivery.hidden) manualDelivery.querySelector("input").checked = false;
+        };
+        role.addEventListener("change", updateDelivery);
+        updateDelivery();
+      }
       const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%+-_";
       const generatePassword = () => {
         const requiredSets = ["ABCDEFGHJKLMNPQRSTUVWXYZ", "abcdefghijkmnopqrstuvwxyz", "23456789", "!@#$%+-_"];
@@ -6025,7 +6035,10 @@ function adminUsers(user, searchParams = new URLSearchParams(), createForm = {})
         <div class="field"><label>Company - optional</label><input name="company" value="${escapeHtml(createValues.company ?? "")}" /></div>
         <div class="field"><label>Phone</label><input name="phone" value="${escapeHtml(createValues.phone ?? "")}" /></div>
         <div class="field"><label>Student photo for certificate - optional</label><input name="photo" type="file" accept="image/jpeg,image/png,image/webp" /></div>
-        <div class="field"><label>Initial password sent by e-mail</label><div class="inline-form" data-password-control><input class="credential-password" name="password" type="password" minlength="12" autocomplete="new-password" data-password-input required /><button class="small-button" type="button" data-password-toggle aria-pressed="false">Show</button><button class="small-button" type="button" data-password-generate>Generate</button><button class="small-button" type="button" data-password-copy>Copy</button></div></div>
+        <div class="field"><label>Initial password</label><div class="inline-form" data-password-control><input class="credential-password" name="password" type="password" minlength="12" autocomplete="new-password" data-password-input required /><button class="small-button" type="button" data-password-toggle aria-pressed="false">Show</button><button class="small-button" type="button" data-password-generate>Generate</button><button class="small-button" type="button" data-password-copy>Copy</button></div></div>
+        ${isFullAdmin(user) ? `<div data-manager-delivery hidden>
+          <label class="checkbox-row"><input type="checkbox" name="manualManagerDelivery" /> I will share the manager login myself. Skip the welcome email.</label>
+        </div>` : ""}
         <button class="button" type="submit">Create user</button>
       </form>
       ${isFullAdmin(user) ? `<article class="panel stack">
@@ -9574,7 +9587,8 @@ async function handlePost(request, response, pathname, user) {
           }
         }
         db.users.push(student);
-        await sendAccountCredentials(student, password);
+        const manualDelivery = role === "manager" && form.get("manualManagerDelivery") === "on";
+        if (!manualDelivery) await sendAccountCredentials(student, password);
         createdUser = student;
       }
       saveDb(db);

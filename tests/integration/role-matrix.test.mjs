@@ -138,7 +138,8 @@ test("manager requests stay private and require explicit, idempotent administrat
     role: "manager", email: "crew.manager@example.com", password: "ManagerTest123!",
     firstNameEn: "Crew", lastNameEn: "Manager", birthDate: "1980-01-01", position: "Manager"
   };
-  await app.postForm("/admin/users/create", manager, adminCookie);
+  await app.postForm("/admin/users/create", { ...manager, manualManagerDelivery: "on" }, adminCookie);
+  assert.ok(!app.readDb().notifications.some(note => note.recipientEmail === manager.email));
   const cookie = await app.login(manager.email, manager.password);
   await app.cacheCsrf("/manager", cookie);
   const photo = {
