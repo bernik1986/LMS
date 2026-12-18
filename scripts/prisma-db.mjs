@@ -3,7 +3,7 @@ import { PrismaPg } from "@prisma/adapter-pg";
 
 export const defaultConnectionString = "postgresql://postgres:postgres@localhost:5432/marine_lms?schema=public";
 
-const userRoles = new Set(["admin", "instructor", "student"]);
+const userRoles = new Set(["admin", "instructor", "manager", "student"]);
 const userStatuses = new Set(["active", "inactive", "deleted"]);
 const courseStatuses = new Set(["active", "inactive"]);
 const applicationStatuses = new Set(["new", "contacted", "accepted", "rejected", "converted_to_user"]);
@@ -99,6 +99,7 @@ export function flattenDb(db) {
     tests,
     questions,
     options,
+    trainingRequests: db.trainingRequests ?? [],
     applications: db.applications ?? [],
     assignments: db.assignments ?? [],
     testAttempts: db.testAttempts ?? [],
@@ -122,6 +123,7 @@ export function migrationSummary(flat) {
     tests: flat.tests.length,
     questions: flat.questions.length,
     options: flat.options.length,
+    trainingRequests: flat.trainingRequests.length,
     applications: flat.applications.length,
     assignments: flat.assignments.length,
     testAttempts: flat.testAttempts.length,
@@ -282,6 +284,7 @@ export async function prismaDataCounts(options = {}) {
   try {
     const [
       users,
+      trainingRequests,
       applications,
       courses,
       lessons,
@@ -299,6 +302,7 @@ export async function prismaDataCounts(options = {}) {
       settings
     ] = await Promise.all([
       prisma.user.count(),
+      prisma.trainingRequest.count(),
       prisma.courseApplication.count(),
       prisma.course.count(),
       prisma.lesson.count(),
@@ -318,6 +322,7 @@ export async function prismaDataCounts(options = {}) {
 
     const counts = {
       users,
+      trainingRequests,
       applications,
       courses,
       lessons,
@@ -359,6 +364,7 @@ async function clearTables(client) {
   await client.material.deleteMany();
   await client.lesson.deleteMany();
   await client.courseAssignment.deleteMany();
+  await client.trainingRequest.deleteMany();
   await client.courseApplication.deleteMany();
   await client.course.deleteMany();
   await client.user.deleteMany();
@@ -534,6 +540,10 @@ async function writeFlatDb(client, flat) {
           sortOrder: Number(option.sortOrder) || 0
         }))
     });
+  }
+
+  if (flat.trainingRequests.length) {
+    await client.trainingRequest.createMany({ data: flat.trainingRequests.map(trainingRequestData) });
   }
 
   if (flat.applications.length) {
@@ -894,6 +904,10 @@ function optionData(option) {
   return { id: option.id, questionId: option.questionId, optionText: option.optionText ?? "", isCorrect: Boolean(option.isCorrect), sortOrder: Number(option.sortOrder) || 0 };
 }
 
+function trainingRequestData({ id, managerId, createdAt, crew }) {
+  return { id, managerId, createdAt: dateOrNow(createdAt), crew };
+}
+
 function applicationData(application, courseIds) {
   return {
     id: application.id, lastName: application.lastName ?? "", firstName: application.firstName ?? "", phone: application.phone ?? "", email: application.email ?? "",
@@ -1031,6 +1045,7 @@ export async function syncPrismaDb(previousDb, nextDb, options = {}) {
       await deleteRecords(tx, "material", removedIds(previous.materials, next.materials));
       await deleteRecords(tx, "lesson", removedIds(previous.lessons, next.lessons));
       await deleteRecords(tx, "courseAssignment", removedIds(previous.assignments, next.assignments));
+      await deleteRecords(tx, "trainingRequest", removedIds(previous.trainingRequests, next.trainingRequests));
       await deleteRecords(tx, "courseApplication", removedIds(previous.applications, next.applications));
 
       await upsertRecords(tx, "user", changedRecords(previous.users, next.users), userData);
@@ -1040,6 +1055,7 @@ export async function syncPrismaDb(previousDb, nextDb, options = {}) {
       await upsertRecords(tx, "test", changedRecords(previous.tests, next.tests).filter((item) => courseIds.has(item.courseId)), testData);
       await upsertRecords(tx, "testQuestion", changedRecords(previous.questions, next.questions).filter((item) => testIds.has(item.testId)), questionData);
       await upsertRecords(tx, "testOption", changedRecords(previous.options, next.options).filter((item) => questionIds.has(item.questionId)), optionData);
+      await upsertRecords(tx, "trainingRequest", changedRecords(previous.trainingRequests, next.trainingRequests), trainingRequestData);
       await upsertRecords(tx, "courseApplication", changedRecords(previous.applications, next.applications), (item) => applicationData(item, courseIds));
       await upsertRecords(tx, "courseAssignment", changedRecords(previous.assignments, next.assignments).filter((item) => userIds.has(item.userId) && courseIds.has(item.courseId)), (item) => assignmentData(item, userIds));
       await upsertRecords(tx, "testAttempt", changedRecords(previous.testAttempts, next.testAttempts).filter((item) => assignmentIds.has(item.assignmentId) && testIds.has(item.testId) && userIds.has(item.userId)), testAttemptData);
@@ -1148,9 +1164,10 @@ export async function loadPrismaDb(options = {}) {
   const shouldDisconnect = !options.prisma;
 
   try {
-    const [users, applications, courses, assignments, testAttempts, certificates, standaloneCertificates, notifications, sessions, passwordResetTokens, auditEvents, certificateEvents, settingsRecord] =
+    const [users, trainingRequests, applications, courses, assignments, testAttempts, certificates, standaloneCertificates, notifications, sessions, passwordResetTokens, auditEvents, certificateEvents, settingsRecord] =
       await Promise.all([
         prisma.user.findMany({ orderBy: [{ createdAt: "asc" }, { email: "asc" }] }),
+        prisma.trainingRequest.findMany({ orderBy: { createdAt: "desc" } }),
         prisma.courseApplication.findMany({ orderBy: { createdAt: "desc" } }),
         prisma.course.findMany({
           orderBy: [{ homeSortOrder: "asc" }, { title: "asc" }],
@@ -1208,6 +1225,7 @@ export async function loadPrismaDb(options = {}) {
           createdAt: dateTimeString(user.createdAt)
         })
       ),
+      trainingRequests: trainingRequests.map(item => ({ ...item, createdAt: dateTimeString(item.createdAt) })),
       applications: applications.map((application) => ({
         id: application.id,
         lastName: application.lastName,

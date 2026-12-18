@@ -156,6 +156,7 @@ test("flattenDb preserves relations and migrationSummary counts every model", ()
     tests: 1,
     questions: 1,
     options: 2,
+    trainingRequests: 0,
     applications: 0,
     assignments: 1,
     testAttempts: 1,

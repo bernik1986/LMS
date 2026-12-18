@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test, { after, before } from "node:test";
+import { randomUUID } from "node:crypto";
 import sharp from "sharp";
 import { startTestServer } from "../helpers/test-server.mjs";
 
@@ -130,6 +131,71 @@ test("students cannot access administration, other students' files, assignments,
     "Stolen"
   );
   assert.notEqual(studentCsrf, adminCsrf);
+});
+
+test("manager requests stay private and require explicit, idempotent administrator approval", async () => {
+  const manager = {
+    role: "manager", email: "crew.manager@example.com", password: "ManagerTest123!",
+    firstNameEn: "Crew", lastNameEn: "Manager", birthDate: "1980-01-01", position: "Manager"
+  };
+  await app.postForm("/admin/users/create", manager, adminCookie);
+  const cookie = await app.login(manager.email, manager.password);
+  await app.cacheCsrf("/manager", cookie);
+  const photo = {
+    name: "photo.png", type: "image/png",
+    buffer: await sharp({ create: { width: 40, height: 50, channels: 3, background: "blue" } }).png().toBuffer()
+  };
+  const submit = (requestId, firstName) => app.postMultipart("/manager/requests", {
+    requestId, person: ["1", "2"],
+    "firstNameEn-1": "Sam", "lastNameEn-1": "Jones", "position-1": "Cook",
+    "birthDate-1": "1994-01-01", "email-1": "sam.jones@example.com",
+    "courses-1": ["course_maritime_safety", "course_first_aid"],
+    "firstNameEn-2": firstName, "lastNameEn-2": "Seafarer", "position-2": "Cadet",
+    "birthDate-2": "1995-04-12", "email-2": "student@example.com",
+    "courses-2": ["course_maritime_safety", "course_first_aid"]
+  }, { "photo-1": photo, "photo-2": photo }, cookie);
+  const before = app.readDb();
+  const requestId = randomUUID();
+  await submit(requestId, "Alex");
+  await submit(requestId, "Alex");
+  const pending = app.readDb();
+  assert.equal(pending.trainingRequests.length, 1);
+  assert.equal(pending.users.length, before.users.length);
+  assert.equal(pending.assignments.length, before.assignments.length);
+  assert.deepEqual(pending.notifications.slice(before.notifications.length).map(note => note.type), ["training_request"]);
+  const [sam, alex] = pending.trainingRequests[0].crew;
+  const adminPath = "/admin/training-requests";
+  async function reviewFields(id) {
+    const review = await app.request(adminPath + "?id=" + id, { headers: { cookie: adminCookie } });
+    return { requestId: id, version: review.text.match(/name="version" value="([^"]+)"/)[1] };
+  }
+  assert.equal((await app.request(sam.photoUrl, { headers: { cookie: studentCookie } })).response.status, 403);
+  assert.equal((await app.request(sam.photoUrl, { headers: { cookie: adminCookie } })).response.status, 200);
+  assert.equal((await app.request("/manager", { headers: { cookie: studentCookie } })).response.status, 403);
+  const decision = { ...await reviewFields(requestId), decision: sam.id, ["courses-" + sam.id]: "course_first_aid" };
+  assert.equal((await app.postForm(adminPath, decision, cookie)).response.status, 403);
+  assert.equal((await app.postForm(adminPath, decision, adminCookie)).response.status, 303);
+  assert.equal((await app.postForm(adminPath, decision, adminCookie)).response.status, 409);
+  const partial = app.readDb();
+  const created = partial.users.find(user => user.email === sam.email);
+  assert.equal(created.photoUrl, sam.photoUrl);
+  assert.equal(partial.notifications.filter(note => note.recipientEmail === sam.email && note.type === "user_registered").length, 1);
+  assert.deepEqual(partial.assignments.filter(item => item.userId === created.id).map(item => item.courseId), ["course_first_aid"]);
+  assert.equal(partial.trainingRequests[0].crew[1].approvedAt, undefined);
+  const confirm = { ...await reviewFields(requestId), decision: "all", ["courses-" + alex.id]: alex.courseIds };
+  assert.equal((await app.postForm(adminPath, confirm, adminCookie)).response.status, 303);
+  const completed = app.readDb();
+  assert.equal(completed.users.length, before.users.length + 1);
+  for (const courseId of alex.courseIds) {
+    assert.equal(completed.assignments.filter(item => item.userId === "user_student" && item.courseId === courseId).length, 1);
+  }
+  const conflictId = randomUUID();
+  await submit(conflictId, "Mismatch");
+  const conflict = { ...await reviewFields(conflictId), decision: "all" };
+  for (const person of app.readDb().trainingRequests[0].crew) conflict["courses-" + person.id] = person.courseIds;
+  assert.equal((await app.postForm(adminPath, conflict, adminCookie)).response.status, 409);
+  assert.equal(app.readDb().assignments.length, completed.assignments.length);
+  assert.ok(app.readDb().trainingRequests[0].crew.every(person => !person.approvedAt));
 });
 
 test("instructors can manage student records and assignments, but every destructive or administrative action is denied", async () => {

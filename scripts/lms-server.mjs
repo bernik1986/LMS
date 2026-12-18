@@ -74,6 +74,16 @@ let queuedNotificationDeliveryTimer = null;
 
 const baseCss = readFileSync(cssPath, "utf8");
 const productCss = `
+.training [hidden] { display: none !important; }
+.training .training-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 18px; }
+.training .training-choice { display: flex; align-items: center; gap: 10px; }
+.training .training-choice select { flex: 1; background: white; border: 1px solid var(--color-line); border-radius: 8px; padding: 12px; color: var(--color-navy); }
+.training .training-person { display: flex; align-items: center; gap: 18px; overflow-wrap: anywhere; }
+.training .training-person img { width: 82px; height: 100px; border-radius: 8px; object-fit: cover; }
+.training .field, .training input, .training select, .training .stack { min-width: 0; max-width: 100%; }
+.training .stack > button { justify-self: start; }
+.training .table-actions { flex-wrap: wrap; }
+.training button:disabled { opacity: .55; cursor: not-allowed; }
 [data-test-wizard] [hidden] { display: none !important; }
 @font-face { font-family: "Marine Certificate Sans"; src: url("/assets/fonts/LiberationSans-Regular.ttf") format("truetype"); font-style: normal; font-weight: 400; font-display: block; }
 @font-face { font-family: "Marine Certificate Sans"; src: url("/assets/fonts/LiberationSans-Regular.ttf") format("truetype"); font-style: normal; font-weight: 500; font-display: block; }
@@ -2480,6 +2490,10 @@ function queueAdminActivityNotification(type, payload, { assignment = null } = {
 
 function defaultEmailTemplates() {
   return {
+    training_request: {
+      subject: "Training request awaiting approval",
+      body: "{{payload}}"
+    },
     new_application: {
       subject: "New course application received",
       body: "A new course application has arrived.\n\n**Application details**\n{{payload}}\n\nReceived: {{date}}"
@@ -3025,7 +3039,9 @@ function scheduleQueuedNotificationDelivery() {
   const pausedUntil = notificationDeliveryPausedUntil();
   const delay = pausedUntil ? Math.max(250, pausedUntil - Date.now()) : 0;
   queuedNotificationDeliveryTimer = setTimeout(async () => {
+    await saveQueue;
     queuedNotificationDeliveryTimer = null;
+    if (lastSaveError) return;
     await deliverPendingNotifications({ includeFailed: false });
     saveDb(db);
   }, delay);
@@ -3137,7 +3153,8 @@ function permanentlyDeleteStudent(student) {
   const certificateIds = new Set(db.certificates.filter((certificate) => certificate.userId === student.id).map((certificate) => certificate.id));
   const email = student.email.toLowerCase();
   const photoPath = normalizeUploadPath(student.photoUrl);
-  const photoSharedByAnotherUser = db.users.some((user) => user.id !== student.id && user.photoUrl === student.photoUrl);
+  const photoSharedByAnotherUser = db.users.some((user) => user.id !== student.id && user.photoUrl === student.photoUrl) ||
+    db.trainingRequests?.some(request => request.crew.some(person => person.photoUrl === student.photoUrl));
   const summary = {
     assignments: assignmentIds.size,
     attempts: db.testAttempts.filter((attempt) => attempt.userId === student.id || assignmentIds.has(attempt.assignmentId)).length,
@@ -3671,6 +3688,11 @@ function isInstructor(user) {
   return user?.role === "instructor";
 }
 
+function accountHome(user) {
+  if (user.role === "manager") return "/manager";
+  return canAccessAdminPanel(user) ? "/admin" : "/dashboard";
+}
+
 function canAccessAdminPanel(user) {
   return isFullAdmin(user) || isInstructor(user);
 }
@@ -4162,6 +4184,7 @@ function uploadReport() {
 
   const photoFileKeys = new Set(
     [
+      ...(db.trainingRequests ?? []).flatMap(request => request.crew.map(person => normalizeUploadPath(person.photoUrl))),
       ...db.users.map((user) => normalizeUploadPath(user.photoUrl ?? "")),
       ...db.certificates.map((certificate) => normalizeUploadPath(certificate.snapshotPhotoUrl ?? ""))
     ]
@@ -4872,6 +4895,7 @@ function roleLabel(role) {
   const labels = {
     admin: "Administrator",
     instructor: "Instructor",
+    manager: "Manager",
     student: "Student"
   };
   return labels[role] ?? role;
@@ -4952,11 +4976,365 @@ function page(title, user, body) {
 </html>`;
 }
 
+function pendingCrewCount() {
+  return (db.trainingRequests ?? []).reduce((total, request) =>
+    total + request.crew.filter(person => !person.approvedAt).length, 0);
+}
+
+function requestError(response, user, message) {
+  const back = isFullAdmin(user) ? "/admin/training-requests" : "/manager";
+  return send(response, page("Training request", user, `<main class="page">
+    <div class="notice danger" role="alert">${escapeHtml(message)}</div>
+    <a class="button" href="${back}">Back to training requests</a></main>`), 409);
+}
+
+function requestedCourses(form, key) {
+  return [...new Set(form.getAll("courses-" + key).map(String))];
+}
+
+function validTrainingCourses(ids) {
+  return ids.length > 0 && ids.every(courseId => courseById(courseId)?.status === "active");
+}
+
+function trainingAccount(person) {
+  const existing = db.users.find(user => user.email.trim().toLowerCase() === person.email);
+  if (!existing) return { label: "New student" };
+  const normalize = value => String(value ?? "").trim().replace(/\s+/g, " ").normalize().toLowerCase();
+  if (existing.role !== "student" || existing.status !== "active") {
+    return { blocked: true, label: "This email belongs to a staff or inactive account." };
+  }
+  if (normalize(existing.firstNameEn) !== normalize(person.firstNameEn) ||
+      normalize(existing.lastNameEn) !== normalize(person.lastNameEn) ||
+      existing.birthDate !== person.birthDate) {
+    return { blocked: true, label: "Email already registered with a different name or date of birth." };
+  }
+  return { existing, label: "Existing student · Only missing courses will be assigned" };
+}
+
+async function submitTrainingRequest(manager, form, response) {
+  const requestId = String(form.get("requestId"));
+  const keys = form.getAll("person").map(String);
+  const fail = message => requestError(response, manager, message);
+  if (!/^[a-f0-9-]{36}$/.test(requestId) || !keys.length || new Set(keys).size !== keys.length) {
+    return fail("Invalid request. Reload the form.");
+  }
+  db.trainingRequests ??= [];
+  const previous = db.trainingRequests.find(item => item.id === requestId);
+  if (previous) {
+    if (previous.managerId !== manager.id) return fail("Reload the form.");
+    return redirect(response, "/manager?submitted=" + requestId);
+  }
+
+  const crew = [];
+  const emails = new Set();
+  for (const key of keys) {
+    if (!/^\d+$/.test(key)) return fail("Invalid crew member.");
+    const field = name => {
+      const value = form.get(name + "-" + key);
+      return typeof value === "string" ? value.trim() : "";
+    };
+    const person = {
+      id: randomUUID(), firstNameEn: field("firstNameEn"), lastNameEn: field("lastNameEn"),
+      birthDate: field("birthDate"), email: field("email").toLowerCase(),
+      position: field("position"), courseIds: requestedCourses(form, key)
+    };
+    const birth = new Date(person.birthDate);
+    if (![person.firstNameEn, person.lastNameEn, person.position].every(value => value && value.length <= 150 && !/[\r\n]/.test(value)) ||
+        !isValidEmailAddress(person.email) || person.email.length > 254 || emails.has(person.email) ||
+        !Number.isFinite(birth.getTime()) || birth >= new Date() || birth.toISOString().slice(0, 10) !== person.birthDate) {
+      return fail("Check the names, positions, dates of birth and unique email addresses.");
+    }
+    const photo = form.get("photo-" + key);
+    if (!imageUploadAllowed(photo) || photo.buffer.length > maxPhotoUploadBytes) {
+      return fail("A valid photo within the size limit is required for each seafarer.");
+    }
+    if (!validTrainingCourses(person.courseIds)) return fail("Choose active courses for each seafarer.");
+    emails.add(person.email);
+    crew.push(person);
+  }
+
+  const files = [];
+  try {
+    for (const [index, person] of crew.entries()) {
+      const saved = saveCertificatePhoto(person, form.get("photo-" + keys[index]));
+      if (!saved.ok) throw new Error(saved.message);
+      files.push(uploadPathFromPublicPath(saved.photoUrl.slice("/uploads/".length)));
+    }
+  } catch (error) {
+    for (const file of files) if (file && existsSync(file)) unlinkSync(file);
+    throw error;
+  }
+  db.trainingRequests.unshift({ id: requestId, managerId: manager.id, createdAt: now(), crew });
+  const lines = crew.map(person => `${displayUserName(person)} — ${person.courseIds.map(courseId => courseById(courseId).title).join(", ")}`);
+  queueAdminActivityNotification("training_request", [
+    `Submitted by ${displayUserName(manager)} (${manager.email})`, "", ...lines, "",
+    `Review request: ${publicBaseUrl}/admin/training-requests?id=${requestId}`
+  ].join("\n"));
+  saveDb(db);
+  await saveQueue;
+  if (lastSaveError) throw lastSaveError;
+  redirect(response, "/manager?submitted=" + requestId);
+}
+
+function assignTrainingCourse(student, course, admin) {
+  if (assignmentFor(student.id, course.id)) return;
+  const assignment = {
+    id: id("assign"), userId: student.id, courseId: course.id, assignedById: admin.id,
+    status: "not_started", assignedAt: now(), startedAt: "", completedAt: "",
+    progressPercent: 0, materialProgress: {}
+  };
+  db.assignments.push(assignment);
+  queueCourseAssignmentNotification(student, course, assignment);
+}
+
+async function reviewTrainingRequest(admin, form, response) {
+  const request = db.trainingRequests?.find(item => item.id === form.get("requestId"));
+  const fail = message => requestError(response, admin, message);
+  if (!request || form.get("version") !== hashSecret(JSON.stringify(request.crew))) {
+    return fail("This request has changed. Reload it to see the latest decisions.");
+  }
+  const action = form.get("decision");
+  const pending = request.crew.filter(person => !person.approvedAt);
+  const selected = pending.filter(person => action === "all" || action === person.id);
+  if (!pending.length || (action !== "save" && !selected.length)) return fail("Choose a pending seafarer.");
+  // Preserve other pending course edits in the same form without approving those people.
+  const edits = pending.filter(person =>
+    action === "save" || selected.includes(person) || form.has("courses-" + person.id)
+  );
+  const plan = edits.map(person => ({
+    person, courseIds: requestedCourses(form, person.id), account: trainingAccount(person)
+  }));
+  for (const { person, courseIds, account } of plan) {
+    if (!validTrainingCourses(courseIds) && (selected.includes(person) || action === "save")) {
+      return fail("Select at least one active course for " + displayUserName(person));
+    }
+    if (selected.includes(person) && account.blocked) return fail(displayUserName(person) + " — " + account.label);
+  }
+
+  const credentials = [];
+  for (const { person, courseIds, account } of plan) {
+    if (validTrainingCourses(courseIds)) person.courseIds = courseIds;
+    if (!selected.includes(person)) continue;
+    let student = account.existing;
+    if (!student) {
+      const password = randomBytes(18).toString("base64url");
+      student = {
+        id: id("user"), role: "student", email: person.email, passwordHash: hashPassword(password),
+        firstNameEn: person.firstNameEn, lastNameEn: person.lastNameEn, birthDate: person.birthDate,
+        company: userById(request.managerId)?.company ?? "", position: person.position, phone: "",
+        photoUrl: person.photoUrl, status: "active", createdById: admin.id, authVersion: 1,
+        mustChangePassword: false, courseNotificationsEnabled: false, createdAt: now()
+      };
+      db.users.push(student);
+      person.delivery = "pending";
+      credentials.push({ person, student, password });
+    }
+    for (const courseId of courseIds) assignTrainingCourse(student, courseById(courseId), admin);
+    person.approvedAt = now();
+    person.approvedBy = admin.id;
+    person.studentId = student.id;
+  }
+  // Commit the decisions, accounts and assignments together before sending login details.
+  saveDb(db);
+  await saveQueue;
+  if (lastSaveError) throw lastSaveError;
+  for (const { person, student, password } of credentials) {
+    person.delivery = await sendAccountCredentials(student, password) ? "sent" : "failed";
+    saveDb(db);
+  }
+  await saveQueue;
+  if (lastSaveError) throw lastSaveError;
+  redirect(response, "/admin/training-requests?id=" + request.id + "&updated=1");
+}
+
+function trainingEditorTools() {
+  const options = db.courses.filter(course => course.status === "active")
+    .sort((a, b) => a.title.localeCompare(b.title))
+    .map(course => `<option value="${escapeHtml(course.id)}">${escapeHtml(course.title)}</option>`).join("");
+  return `<template id="course-choice">
+    <div class="training-choice">
+      <select aria-label="Course" required><option value="">Select a course</option>${options}</select>
+      <button class="small-button" type="button" data-remove-course>Remove</button>
+    </div>
+  </template>
+  <script nonce="{{CSP_NONCE}}">
+    (() => {
+      const form = document.querySelector("[data-training]");
+      if (!form) return;
+      const crew = form.querySelector("[data-crew]");
+      let nextKey = 1;
+      function addCourse(group, value = "") {
+        const row = document.querySelector("#course-choice").content.firstElementChild.cloneNode(true);
+        const select = row.querySelector("select");
+        select.name = "courses-" + group.dataset.courses;
+        select.value = value;
+        if (value && !select.value) select.options[0].textContent = "Course unavailable — choose another";
+        group.append(row);
+      }
+      function refresh() {
+        const people = form.querySelectorAll("[data-seafarer]");
+        people.forEach((card, index) => {
+          card.querySelector("h3").textContent = "Seafarer " + (index + 1);
+          card.querySelector("[data-remove-person]").hidden = people.length === 1;
+        });
+        form.querySelectorAll("[data-courses]").forEach(group => {
+          const choices = [...group.querySelectorAll("select")];
+          for (const select of choices) {
+            select.nextElementSibling.hidden = choices.length === 1;
+            for (const option of select.options) {
+              option.disabled = !!option.value && choices.some(other => other !== select && other.value === option.value);
+            }
+          }
+        });
+      }
+      function addPerson() {
+        const card = document.querySelector("#seafarer").content.firstElementChild.cloneNode(true);
+        const key = String(nextKey++);
+        card.querySelector("[name=person]").value = key;
+        card.querySelectorAll("[data-field]").forEach(input => input.name = input.dataset.field + "-" + key);
+        const group = card.querySelector("[data-courses]");
+        group.dataset.courses = key;
+        addCourse(group);
+        crew.append(card);
+        refresh();
+        return card;
+      }
+      if (crew) addPerson();
+      form.querySelectorAll("[data-selected]").forEach(group => {
+        JSON.parse(group.dataset.selected).forEach(id => addCourse(group, id));
+      });
+      refresh();
+      form.addEventListener("change", refresh);
+      form.addEventListener("click", event => {
+        const button = event.target.closest("button");
+        if (!button) return;
+        if (button.hasAttribute("data-add-person")) addPerson().querySelector("[data-field]").focus();
+        if (button.hasAttribute("data-remove-person")) button.closest("[data-seafarer]").remove();
+        if (button.hasAttribute("data-add-course")) {
+          const group = button.previousElementSibling;
+          addCourse(group);
+          group.lastElementChild.querySelector("select").focus();
+        }
+        if (button.hasAttribute("data-remove-course")) button.closest(".training-choice").remove();
+        refresh();
+      });
+      form.addEventListener("submit", event => {
+        if (event.submitter?.name === "decision" && event.submitter.value !== "save") {
+          const message = event.submitter.value === "all" ? "Approve all pending seafarers and assign the selected courses?" : "Approve this seafarer and save the other course edits?";
+          if (!window.confirm(message)) event.preventDefault();
+        }
+      });
+    })();
+  </script>`;
+}
+
+function trainingSummary(person) {
+  return person.courseIds.map(courseId => escapeHtml(courseById(courseId)?.title || "Unavailable course")).join(" · ");
+}
+
+function managerPage(manager, params) {
+  const requests = (db.trainingRequests ?? []).filter(item => item.managerId === manager.id);
+  const submitted = requests.some(item => item.id === params.get("submitted"));
+  return page("Training requests", manager, `<main class="page training stack">
+    <header><span class="eyebrow">Manager · ${escapeHtml(displayUserName(manager))}</span>
+      <h1>Training requests</h1>
+      <p class="muted">Students receive access after administrator approval.</p></header>
+    ${submitted ? '<div class="notice" role="status">Request submitted for review.</div>' : ""}
+    <template id="seafarer">
+      <article class="panel stack" data-seafarer>
+        <div class="section-heading"><h3>Seafarer</h3><button type="button" class="small-button danger" data-remove-person>Remove seafarer</button></div>
+        <input type="hidden" name="person">
+        <div class="training-fields">
+          <label class="field">First and middle names (English)<input data-field="firstNameEn" maxlength="150" required></label>
+          <label class="field">Last name (English)<input data-field="lastNameEn" maxlength="150" required></label>
+          <label class="field">Date of birth<input type="date" data-field="birthDate" max="${now().slice(0,10)}" required></label>
+          <label class="field">Position<input data-field="position" maxlength="150" required></label>
+          <label class="field">Student email<input type="email" data-field="email" maxlength="254" required></label>
+          <label class="field">Certificate photo (up to ${maxPhotoUploadBytes / 1048576} MB)<input type="file" data-field="photo" accept="image/jpeg,image/png,image/webp" required></label>
+        </div>
+        <strong>Courses</strong>
+        <div class="stack" data-courses></div>
+        <button type="button" class="small-button" data-add-course>+ Add course</button>
+      </article>
+    </template>
+    <form class="stack" method="post" action="/manager/requests" enctype="multipart/form-data" data-training>
+      <input type="hidden" name="requestId" value="${randomUUID()}">
+      <noscript>Enable JavaScript to add seafarers and select courses.</noscript>
+      <div class="stack" data-crew></div>
+      <div class="table-actions"><button class="button secondary" type="button" data-add-person>+ Add seafarer</button>
+      <button type="submit" class="button">Submit training request</button></div>
+    </form>
+    ${trainingEditorTools()}
+    <h2>My requests</h2>
+    ${requests.map(request => `<article class="panel stack">
+      <strong>${formatDate(request.createdAt)} · ${request.crew.length} seafarer(s)</strong>
+      ${request.crew.map(person => `<div>${escapeHtml(displayUserName(person))} · ${person.approvedAt ? "Approved" : "Pending review"}
+        <p class="muted">${trainingSummary(person)}</p></div>`).join("")}</article>`).join("") || '<p class="muted">No requests yet.</p>'}
+  </main>`);
+}
+
+function trainingReviewCard(person) {
+  const account = trainingAccount(person);
+  const deliveryWarning = person.delivery && person.delivery !== "sent";
+  return `<article class="panel stack">
+    <div class="training-person">
+      <a href="${escapeHtml(person.photoUrl)}" target="_blank" rel="noopener"><img src="${escapeHtml(person.photoUrl)}" alt="Certificate photo"></a>
+      <div><h3>${escapeHtml(displayUserName(person))}</h3>
+        <p>${escapeHtml(person.position)} · Born ${formatDate(person.birthDate)}</p>
+        <p>${escapeHtml(person.email)}</p></div>
+    </div>
+    ${person.approvedAt ? `<strong>Approved · ${formatDate(person.approvedAt)} · ${escapeHtml(displayUserName(userById(person.approvedBy)))}</strong>
+      <p>${trainingSummary(person)}</p>
+      ${deliveryWarning ? `<div class="notice danger">Login email delivery unconfirmed. <a href="/admin/users?studentId=${person.studentId}">Check account and reset password</a></div>` : ""}` :
+      `<div class="${account.blocked ? "notice danger" : "muted"}">${escapeHtml(account.label)}</div>
+      <div class="stack" data-courses="${person.id}" data-selected="${escapeHtml(JSON.stringify(person.courseIds))}"></div>
+      <button class="small-button" type="button" data-add-course>+ Add course</button>
+      <button class="button" name="decision" value="${person.id}" formnovalidate ${account.blocked ? "disabled" : ""}>Approve seafarer</button>`}
+  </article>`;
+}
+
+function trainingReviewPage(admin, params) {
+  const requests = db.trainingRequests ?? [];
+  const selected = requests.find(item => item.id === params.get("id"));
+  if (!selected) {
+    return adminShell(admin, "Training requests", `<section class="section stack">
+      <h1>Training requests</h1>
+      ${requests.map(item => {
+        const pending = item.crew.filter(person => !person.approvedAt).length;
+        return `<article class="panel stack">
+          <strong>${escapeHtml(displayUserName(userById(item.managerId)))} · ${formatDate(item.createdAt)} · ${pending ? pending + " pending" : "Approved"}</strong>
+          <p>${item.crew.map(person => escapeHtml(displayUserName(person))).join(", ")}</p>
+          <a class="small-button primary" href="/admin/training-requests?id=${item.id}">Review request</a>
+        </article>`;
+      }).join("") || '<p class="muted">No requests yet.</p>'}
+    </section>`);
+  }
+  const manager = userById(selected.managerId);
+  const pending = selected.crew.filter(person => !person.approvedAt);
+  return adminShell(admin, "Review training request", `<section class="section stack training">
+    <a href="/admin/training-requests">All training requests</a>
+    <h1>Review training request</h1>
+    <p>${escapeHtml(displayUserName(manager))} · ${escapeHtml(manager?.company || manager?.email || "")} · ${formatDate(selected.createdAt)}</p>
+    ${params.has("updated") ? '<div class="notice" role="status">Request updated.</div>' : ""}
+    <form class="stack" method="post" action="/admin/training-requests" data-training>
+      <input type="hidden" name="requestId" value="${selected.id}">
+      <input type="hidden" name="version" value="${hashSecret(JSON.stringify(selected.crew))}">
+      ${selected.crew.map(trainingReviewCard).join("")}
+      ${pending.length ? `<div class="table-actions">
+        <button class="button secondary" name="decision" value="save">Save course changes</button>
+        <button class="button" name="decision" value="all" ${pending.some(person => trainingAccount(person).blocked) ? "disabled" : ""}>Approve all pending (${pending.length})</button>
+      </div>` : ""}
+    </form>
+    ${trainingEditorTools()}
+  </section>`);
+}
+
 function adminShell(user, title, body) {
   const navLinks = isFullAdmin(user)
     ? `<a href="/admin">Dashboard</a>
           <a href="/admin/users">Students</a>
           <a href="/admin/courses">Courses</a>
+          <a href="/admin/training-requests">Training requests (${pendingCrewCount()})</a>
           <a href="/admin/applications">Applications</a>
           <a href="/admin/tests">Tests &amp; results</a>
           <a href="/admin/checks">Invoices &amp; reports</a>
@@ -5548,13 +5926,13 @@ function adminUsers(user, searchParams = new URLSearchParams(), createForm = {})
   const params = listParams(searchParams);
   const createValues = createForm.values ?? {};
   const createError = String(createForm.error ?? "").trim();
-  const createRole = ["student", "instructor", "admin"].includes(createValues.role) ? createValues.role : "student";
+  const createRole = ["student", "instructor", "manager", "admin"].includes(createValues.role) ? createValues.role : "student";
   const students = db.users.filter((item) =>
     item.role === "student" &&
     (isFullAdmin(user) || item.status !== "deleted") &&
     matchesQuery([item.firstNameEn, item.lastNameEn, item.email, item.position, item.company, item.status], params.q)
   );
-  const staff = db.users.filter((item) => ["admin", "instructor"].includes(item.role));
+  const staff = db.users.filter((item) => ["admin", "instructor", "manager"].includes(item.role));
   const pagination = paginateItems(students, params);
   const createdUser = userById(searchParams.get("created"));
   const createdNotice = createdUser
@@ -5597,7 +5975,7 @@ function adminUsers(user, searchParams = new URLSearchParams(), createForm = {})
         <h2>${isFullAdmin(user) ? "Create user" : "Create student"}</h2>
         ${createError ? `<div class="notice danger" role="alert">${escapeHtml(createError)}</div>` : ""}
         ${isFullAdmin(user)
-          ? `<div class="field"><label>Role</label><select name="role"><option value="student"${createRole === "student" ? " selected" : ""}>Student</option><option value="instructor"${createRole === "instructor" ? " selected" : ""}>Instructor</option><option value="admin"${createRole === "admin" ? " selected" : ""}>Administrator</option></select></div>`
+          ? `<div class="field"><label>Role</label><select name="role"><option value="student"${createRole === "student" ? " selected" : ""}>Student</option><option value="instructor"${createRole === "instructor" ? " selected" : ""}>Instructor</option><option value="manager"${createRole === "manager" ? " selected" : ""}>Manager</option><option value="admin"${createRole === "admin" ? " selected" : ""}>Administrator</option></select></div>`
           : `<input type="hidden" name="role" value="student" />`}
         <div class="field"><label>E-mail</label><input name="email" type="email" value="${escapeHtml(createValues.email ?? "")}" required /></div>
         <div class="field"><label>First name</label><input name="firstNameEn" value="${escapeHtml(createValues.firstNameEn ?? "")}" required /></div>
@@ -7790,6 +8168,7 @@ function auditAdminAction(admin, pathname, form) {
 
 function auditActionLabel(action = "") {
   const exact = {
+    "/admin/training-requests": "Training request reviewed",
     "/admin/users/create": "New user registered",
     "/admin/users/verify-password": "Student password checked",
     "/admin/users/reset-password": "Student password reset",
@@ -8426,6 +8805,12 @@ async function handlePost(request, response, pathname, user) {
     return;
   }
 
+  if (pathname === "/manager/requests") {
+    if (user?.role !== "manager") return send(response, "Access denied", 403);
+    return submitTrainingRequest(user, form, response);
+  }
+  if (user?.role === "manager" && pathname.startsWith("/dashboard")) return send(response, "Access denied", 403);
+
   if (pathname === "/login") {
     const email = form.get("email")?.toString().trim().toLowerCase();
     const password = form.get("password")?.toString() ?? "";
@@ -8463,7 +8848,7 @@ async function handlePost(request, response, pathname, user) {
     csrfTokens.set(found.id, csrfToken);
     saveDb(db);
     response.writeHead(303, {
-      Location: canAccessAdminPanel(found) ? "/admin" : "/dashboard",
+      Location: accountHome(found),
       "Set-Cookie": sessionCookie(sessionId),
       ...responseSecurityHeaders()
     });
@@ -8692,6 +9077,10 @@ async function handlePost(request, response, pathname, user) {
     if (isInstructor(admin) && !["/admin/users/create", "/admin/users/update", "/admin/users/photo", "/admin/assignments/create"].includes(pathname)) {
       send(response, adminShell(admin, "Access denied", `<section class="section"><div class="notice danger">An instructor can create a student, edit their details, upload a photo, and assign a course. This action is not permitted.</div><a class="button" href="/admin/users">Users</a></section>`), 403);
       return;
+    }
+
+    if (pathname === "/admin/training-requests") {
+      return reviewTrainingRequest(admin, form, response);
     }
 
     if (pathname === "/admin/checks/template") {
@@ -9092,7 +9481,7 @@ async function handlePost(request, response, pathname, user) {
       const birthDate = form.get("birthDate")?.toString() ?? "";
       const position = form.get("position")?.toString().trim() ?? "";
       const requestedRole = form.get("role")?.toString() ?? "student";
-      const role = isFullAdmin(admin) && ["student", "instructor", "admin"].includes(requestedRole) ? requestedRole : "student";
+      const role = isFullAdmin(admin) && ["student", "instructor", "manager", "admin"].includes(requestedRole) ? requestedRole : "student";
       const password = form.get("password")?.toString() ?? "";
       const duplicate = db.users.some((item) => item.email.toLowerCase() === email.toLowerCase());
       if (duplicate) {
@@ -9354,24 +9743,9 @@ async function handlePost(request, response, pathname, user) {
     if (pathname === "/admin/assignments/create") {
       const userId = form.get("userId")?.toString();
       const courseId = form.get("courseId")?.toString();
-      if (userId && courseId && !assignmentFor(userId, courseId)) {
-        const assignment = {
-          id: id("assign"),
-          userId,
-          courseId,
-          assignedById: admin.id,
-          status: "not_started",
-          assignedAt: now(),
-          startedAt: "",
-          completedAt: "",
-          progressPercent: 0,
-          materialProgress: {}
-        };
-        db.assignments.push(assignment);
-        const student = userById(userId);
-        const course = courseById(courseId);
-        queueCourseAssignmentNotification(student, course, assignment);
-      }
+      const student = userById(userId);
+      const course = courseById(courseId);
+      if (student && course) assignTrainingCourse(student, course, admin);
       saveDb(db);
       redirect(response, "/admin/users");
       return;
@@ -10095,6 +10469,13 @@ async function handleRequest(request, response) {
     return;
   }
 
+  if (pathname === "/manager") {
+    const manager = requireUser(request, response);
+    if (!manager) return;
+    if (manager.role !== "manager") return send(response, "Access denied", 403);
+    return send(response, managerPage(manager, url.searchParams));
+  }
+
   if (pathname === "/") return send(response, homePage(user, url.searchParams.get("feedback") === "1"));
   if (pathname === "/login") return send(response, loginPage(user, url.searchParams.get("notice") ?? ""));
   if (pathname === "/forgot-password") return send(response, forgotPasswordPage(user, url.searchParams.get("success") === "1"));
@@ -10102,7 +10483,7 @@ async function handleRequest(request, response) {
   if (pathname === "/first-login") {
     const account = requireUser(request, response);
     if (!account) return;
-    return redirect(response, canAccessAdminPanel(account) ? "/admin" : "/dashboard");
+    return redirect(response, accountHome(account));
   }
   if (pathname === "/blog") return send(response, await blogPage(user));
   if (pathname === "/about") return send(response, aboutPage(user));
@@ -10149,6 +10530,7 @@ async function handleRequest(request, response) {
       return send(response, adminShell(admin, "Access denied", `<section class="section"><div class="notice danger">An instructor can only register students and assign courses.</div><a class="button" href="/admin/users">Users</a></section>`), 403);
     }
     if (pathname === "/admin") return send(response, adminDashboard(admin, url.searchParams.get("notice") ?? ""));
+    if (pathname === "/admin/training-requests") return send(response, trainingReviewPage(admin, url.searchParams));
     if (pathname === "/admin/applications") return send(response, adminApplications(admin, url.searchParams));
     if (pathname === "/admin/users") return send(response, adminUsers(admin, url.searchParams));
     if (pathname === "/admin/reports") return send(response, adminReports(admin, url.searchParams));
@@ -10228,6 +10610,7 @@ async function handleRequest(request, response) {
   if (pathname.startsWith("/dashboard")) {
     const student = requireUser(request, response);
     if (!student) return;
+    if (student.role === "manager") return redirect(response, "/manager");
     if (canAccessAdminPanel(student)) return redirect(response, "/admin");
     if (pathname === "/dashboard") return send(response, studentDashboard(student, url.searchParams.get("notice") ?? ""));
     if (pathname === "/dashboard/courses") return send(response, studentCourses(student));

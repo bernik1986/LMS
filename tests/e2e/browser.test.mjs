@@ -17,7 +17,7 @@ function trackBrowserErrors(page) {
   const errors = [];
   page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));
   page.on("console", (message) => {
-    if (message.type() === "error" && !/favicon/i.test(message.text())) {
+    if (message.type() === "error" && !/\/favicon\.ico$/.test(message.location().url)) {
       errors.push(`console: ${message.text()}`);
     }
   });
@@ -168,7 +168,7 @@ test("admin browser screens expose New Course on demand and allow selecting an a
   await page.goto(`${app.baseUrl}/admin/users`);
   const roleSelect = page.locator('form[action="/admin/users/create"] select[name="role"]');
   assert.ok(await roleSelect.isVisible());
-  assert.deepEqual(await roleSelect.locator("option").allTextContents(), ["Student", "Instructor", "Administrator"]);
+  assert.deepEqual(await roleSelect.locator("option").allTextContents(), ["Student", "Instructor", "Manager", "Administrator"]);
 
   let deletionConfirmation = "";
   page.once("dialog", async (dialog) => {

@@ -9,6 +9,7 @@ datasource db {
 enum UserRole {
   admin
   instructor
+  manager
   student
 }
 
@@ -113,6 +114,15 @@ model User {
   @@index([role])
   @@index([status])
   @@index([createdById])
+}
+
+model TrainingRequest {
+  id        String   @id
+  managerId String
+  createdAt DateTime @default(now())
+  crew      Json
+
+  @@index([managerId])
 }
 
 model CourseApplication {
