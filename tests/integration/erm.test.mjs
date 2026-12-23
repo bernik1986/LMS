@@ -2,13 +2,6 @@ import { existsSync } from "node:fs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { startTestServer } from "../helpers/test-server.mjs";
-import { checkStudent } from "../../scripts/erm/acceptance.mjs";
-
-test("C33 acceptance marker cannot be inferred from a student's display name or email",()=>{
-  assert.equal(checkStudent({email:"c33@example.invalid",role:"student"}),false);
-  assert.equal(checkStudent({role:"student",source:{c33Acceptance:"wrong"}}),false);
-  assert.equal(checkStudent(undefined),false);
-});
 
 test("C33 import, 45 steps, 20/30 fail, 21/30 pass, existing template, one automatic certificate",{
   skip:!existsSync(new URL("../../data/erm/course-data.js",import.meta.url))

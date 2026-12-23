@@ -1,8 +1,7 @@
-import { readFileSync } from "node:fs";
+import { verifyC33 } from "./acceptance.mjs";
 import { loadLocalEnv } from "../env.mjs";
 import { createPrismaClient } from "../prisma-db.mjs";
 import { COURSE_ID, TITLE, revision, install } from "./catalog.mjs";
-import { checkStudent } from "./acceptance.mjs";
 import { pathToFileURL } from "node:url";
 
 const include={lessons:{orderBy:{sortOrder:"asc"},include:{materials:true}},
@@ -10,25 +9,8 @@ const include={lessons:{orderBy:{sortOrder:"asc"},include:{materials:true}},
   assignments:{select:{id:true,courseId:true,startedAt:true,completedAt:true,status:true,activeTestStartedAt:true,materialProgress:true}},
   _count:{select:{certificates:true}}};
 
-async function prepareCheck(tx, data) {
-  const {token,passwordHash}=data;
-  if (!/^[a-f0-9]{32}$/.test(token) || !/^[a-f0-9]{32}:[a-f0-9]{64}$/.test(passwordHash) || data.revision!==revision) {
-    throw Error("Invalid acceptance enrolment");
-  }
-  const id="erm_check_"+token;
-  const previous=await tx.user.findUnique({where:{id}});
-  if(previous){
-    if (!checkStudent(previous) || previous.passwordHash!==passwordHash) throw Error("Unexpected account");
-    return;
-  }
-  await tx.user.create({data:{id,role:"student",passwordHash,email:"c33-"+token+"@example.invalid",
-    firstNameEn:"TEST ONLY",lastNameEn:"NOT VALID",position:"SYSTEM TEST",company:"TEST ONLY",
-    courseNotificationsEnabled:true,source:{c33Acceptance:token},
-    assignments:{create:{id:"check_"+token,courseId:COURSE_ID,materialProgress:{}}}}});
-}
-
 // Only the C33 structure, exam policy and auto-issue flag are written. No updates to historical records.
-export async function provision(prisma,{apply=false,account=null}={}) {
+export async function provision(prisma,{apply=false}={}) {
   return prisma.$transaction(async tx=>{
     await tx.$queryRaw`SELECT id FROM "Course" WHERE id=${COURSE_ID} FOR UPDATE`;
     const c=await tx.course.findUnique({where:{id:COURSE_ID},include});
@@ -77,8 +59,7 @@ export async function provision(prisma,{apply=false,account=null}={}) {
       after.test.questions.some(q=>q.options.length!==3||q.options.filter(o=>o.isCorrect).length!==1)) {
       throw Error("C33 invariants failed. Rolling back");
     }
-    if(account)await prepareCheck(tx,account);
-    return {revision,changed,required,questions:30,passingPercent:70,autoIssue:true,templatePreserved:true,check:!!account};
+    return {revision,changed,required,questions:30,passingPercent:70,autoIssue:true,templatePreserved:true};
   },{isolationLevel:"Serializable",maxWait:10000,timeout:30000});
 }
 
@@ -87,8 +68,11 @@ if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
   if(!process.env.DATABASE_URL) throw Error("Database not configured");
   const prisma=createPrismaClient();
   try{
-    const account=process.env.C33_ACCEPTANCE_FILE?JSON.parse(readFileSync(process.env.C33_ACCEPTANCE_FILE,"utf8")):null;
-    console.log("C33 result",JSON.stringify(await provision(prisma,{apply:process.argv.includes("--apply"),account})));
+    if(process.argv.includes("--verify")) {
+      await verifyC33(prisma);
+    } else {
+      console.log("C33 result",JSON.stringify(await provision(prisma,{apply:process.argv.includes("--apply")})));
+    }
   } catch(e) {
     console.error("C33 provision failed",e.code??(e.constructor===Error?e.message:"database error"));
     process.exitCode=1;

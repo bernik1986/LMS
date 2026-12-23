@@ -13,7 +13,7 @@ concurrency:
 jobs:
   deploy:
     permissions:
-      contents: write
+      contents: read
     runs-on: ubuntu-latest
     env:
       PROD_HOST: ${{ secrets.PROD_HOST }}
@@ -73,29 +73,6 @@ jobs:
           chmod 600 ~/.ssh/production_key
           ssh-keyscan -p "${PROD_PORT:-22}" "$PROD_HOST" >> ~/.ssh/known_hosts
 
-      - name: Prepare private C33 package
-        if: steps.secrets.outputs.ready == 'true'
-        shell: bash
-        env:
-          C33_KEY: ${{ secrets.C33_DELIVERY_KEY }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          umask 077
-          if [ -z "$C33_KEY" ]; then exit 0; fi
-          gh api "/repos/$GITHUB_REPOSITORY/releases/assets/927908391" -H 'Accept: application/octet-stream' > "$RUNNER_TEMP/c33.bin"
-          echo "5bcce69865c2c1c35e10b85bb9cfec982da4374b7ba15168ed7f8758316f981b  $RUNNER_TEMP/c33.bin" | sha256sum --check
-          node --input-type=module <<'JS'
-          import {createDecipheriv} from 'node:crypto';
-          import {readFileSync,writeFileSync} from 'node:fs';
-          const dir=process.env.RUNNER_TEMP;
-          const buf=readFileSync(dir+'/c33.bin');
-          const dec=createDecipheriv('aes-256-gcm',Buffer.from(process.env.C33_KEY,'hex'),buf.subarray(0,12));
-          dec.setAuthTag(buf.subarray(-16));
-          const plain=Buffer.concat([dec.update(buf.subarray(12,-16)),dec.final()]);
-          writeFileSync(dir+'/c33.tar',plain,{mode:0o600,flag:'wx'});
-          JS
-
       - name: Upload source archive
         if: steps.secrets.outputs.ready == 'true'
         shell: bash
@@ -103,9 +80,6 @@ jobs:
           ssh_port="${PROD_PORT:-22}"
           remote_path="${PROD_PATH:-/opt/marine-lms/app}"
           ssh -i ~/.ssh/production_key -p "$ssh_port" "$PROD_USER@$PROD_HOST" "mkdir -p /opt/marine-lms/releases"
-          if [ -s "$RUNNER_TEMP/c33.tar" ]; then
-            scp -i ~/.ssh/production_key -P "$ssh_port" "$RUNNER_TEMP/c33.tar" "$PROD_USER@$PROD_HOST:/opt/marine-lms/releases/c33-$GITHUB_SHA.tar"
-          fi
           scp -i ~/.ssh/production_key -P "$ssh_port" /tmp/marine-lms-${GITHUB_SHA}.tar.gz "$PROD_USER@$PROD_HOST:/opt/marine-lms/releases/marine-lms-${GITHUB_SHA}.tar.gz"
           echo "REMOTE_APP_PATH=$remote_path" >> "$GITHUB_ENV"
 
@@ -151,23 +125,7 @@ jobs:
           npm run audit:prod
           npm run prod:check:no-uploads
 
-          C33="/opt/marine-lms/releases/c33-$GITHUB_SHA.tar"
-          if [ -s "$C33" ]; then
-            umask 077
-            temp=$(mktemp -d /opt/marine-lms/releases/c33.XXXXXXXX)
-            trap 'rm -f -- "$C33" "$temp/check.json"' EXIT
-            tar -xf "$C33" -C "$temp"
-            if [ -e "$APP/data/erm" ]; then
-              diff -qr "$APP/data/erm" "$temp/erm"
-            else
-              mv "$temp/erm" "$APP/data/erm"
-            fi
-            node scripts/erm/provision.mjs
-            C33_ACCEPTANCE_FILE="$temp/check.json" node scripts/erm/provision.mjs --apply
-            umask 022
-          fi
-          test -s data/erm/course-data.js
-
+          node scripts/erm/provision.mjs --verify
           pm2 startOrReload ecosystem.config.cjs --update-env
           pm2 save
           health_url="http://127.0.0.1:${PORT:-3000}/healthz"

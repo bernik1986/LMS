@@ -13,7 +13,6 @@ import { loadLocalEnv } from "./env.mjs";
 import { createPrismaClient, loadPrismaDb, maskedConnectionString, replacePrismaDb, resolveConnectionString, syncPrismaDb } from "./prisma-db.mjs";
 import { prepareAssessmentCorrection } from "./assessment-regrade.mjs";
 
-import { checkStudent, endCheck, muteCheckNotifications } from "./erm/acceptance.mjs";
 
 loadLocalEnv();
 
@@ -8978,21 +8977,9 @@ async function handlePost(request, response, pathname, user) {
   }
 
   if (pathname === "/logout") {
-    if (checkStudent(user)) {
-      endCheck(db, user);
-      csrfTokens.delete(user.id);
-    }
     const sessionId = getCookie(request, "sid");
     db.sessions = (db.sessions ?? []).filter((session) => session.tokenHash !== hashSecret(sessionId));
     saveDb(db);
-    if (checkStudent(user)) {
-      await saveQueue;
-      if (lastSaveError) throw lastSaveError;
-      if (user.photoUrl?.startsWith("/uploads/" + user.id + "-") &&
-          /^\/uploads\/erm_check_[a-f0-9]{32}-\d+\.png$/.test(user.photoUrl)) {
-        deleteUploadFile(uploadPathFromPublicPath(user.photoUrl.slice("/uploads/".length)));
-      }
-    }
     response.writeHead(303, {
       Location: "/",
       "Set-Cookie": sessionCookie("", 0),
@@ -10553,7 +10540,6 @@ async function handlePost(request, response, pathname, user) {
       `**Student:** ${displayUserName(student)}\n**Email:** ${student.email}\n**Course:** ${course.title}\n**Result:** ${passed ? "Passed - course completed" : "Not passed - course not completed"}\n**Score:** ${scorePercent}%\n**Passing score:** ${course.test.passingPercent}%\n**Attempt:** ${attempt.attemptNumber}${expired ? "\n**Reason:** Time limit expired" : ""}\n\nOpen student record: ${publicBaseUrl.replace(/\/$/, "")}/admin/users/${student.id}`,
       { assignment }
     );
-    if (checkStudent(student)) muteCheckNotifications(db, student, assignment);
     saveDb(db);
     if (erm.integrated(course)) {
       await saveQueue;
@@ -10774,7 +10760,6 @@ async function handleRequest(request, response) {
   if (verifyMatch) {
     const certificateNumberToVerify = decodeURIComponent(verifyMatch[1]).toUpperCase();
     const cert = certificateByNumber(certificateNumberToVerify);
-    if (cert && checkStudent(userById(cert.userId))) return send(response, verifyCertificatePage(null), 404);
     return send(response, verifyCertificatePage(cert), cert ? 200 : 404);
   }
 
