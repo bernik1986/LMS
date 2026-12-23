@@ -126,6 +126,7 @@ jobs:
           npm run prod:check:no-uploads
 
           node scripts/erm/provision.mjs --verify
+          if [ -f data/brm/course-data.js ]; then node scripts/brm/provision.mjs --verify; fi
           pm2 startOrReload ecosystem.config.cjs --update-env
           pm2 save
           health_url="http://127.0.0.1:${PORT:-3000}/healthz"

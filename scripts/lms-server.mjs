@@ -17,9 +17,12 @@ import { prepareAssessmentCorrection } from "./assessment-regrade.mjs";
 loadLocalEnv();
 
 // Business data and recordings are provisioned privately, outside the source archive.
-const erm = existsSync(new URL("../data/erm/course-data.js", import.meta.url))
-  ? await import("./erm/server.mjs")
-  : { integrated: () => false, authorized: () => false };
+const coursePlayers = [];
+if(existsSync(new URL("../data/erm/course-data.js", import.meta.url)))coursePlayers.push(await import("./erm/server.mjs"));
+if(existsSync(new URL("../data/brm/course-data.js", import.meta.url)))coursePlayers.push(await import("./brm/server.mjs"));
+function playerFor(course) {
+  return coursePlayers.find(player => player.integrated(course));
+}
 
 const host = process.env.HOST ?? "127.0.0.1";
 const port = Number(process.env.PORT ?? 3000);
@@ -820,8 +823,10 @@ function saveDb(data) {
 }
 
 let db = await loadDb();
-if (db.courses.some(c => c.id === "wp_course_3604" && c.lessons.some(l => l.source?.system === "merchant-erm") && !erm.integrated(c))) {
-  throw Error("The C33 database and ERM content package do not match");
+for (const course of db.courses) {
+  if (course.lessons.some(l => ["merchant-erm","bridge-brm"].includes(l.source?.system)) && !playerFor(course)) {
+    throw Error("The course structure and private content package do not match");
+  }
 }
 persistedDb = cloneDb(db);
 
@@ -4545,7 +4550,7 @@ function recalculateAssignment(assignment) {
 
 function canTakeTest(assignment) {
   const course = courseById(assignment.courseId);
-  if (erm.integrated(course) && (course.status !== "active" || erm.nextStep(assignment) < 45 ||
+  if (playerFor(course) && (course.status !== "active" || playerFor(course).nextStep(assignment) < playerFor(course).steps.length ||
       assignment.status === "test_passed" || assignment.status === "completed")) return false;
   if (!course?.test || course.test.status !== "active" || !isTestValid(course.test)) return false;
   recalculateAssignment(assignment);
@@ -6173,7 +6178,7 @@ function adminStudentDetail(admin, student) {
               return `<tr>
                 <td>${escapeHtml(course?.title ?? "Course deleted")}</td>
                 <td>${badge(assignment.status)}</td>
-                <td>${assignment.progressPercent ?? 0}%${erm.integrated(course) ? erm.report(assignment, escapeHtml) : ""}</td>
+                <td>${assignment.progressPercent ?? 0}%${playerFor(course) ? playerFor(course).report(assignment, escapeHtml) : ""}</td>
                 <td>${attemptsFor(assignment.id).length} / ${(course?.test?.attemptsLimit ?? 0) + (assignment.extraTestAttempts ?? 0)}</td>
                 <td>${cert ? `<div class="table-actions"><a class="small-button primary" href="/certificates/${cert.id}">Open certificate</a><a class="small-button" href="/certificates/${cert.id}.pdf">PDF</a><span class="muted">${escapeHtml(cert.certificateNumber)}</span></div>` : `<span class="muted">No certificate</span>`}</td>
                 <td>${assignmentAdminActions(assignment, returnTo)}</td>
@@ -8534,7 +8539,7 @@ function courseCard(assignment) {
     <p class="muted">Progress: ${assignment.progressPercent}%</p>
     <div class="table-actions">
       <a class="small-button primary" href="/dashboard/courses/${assignment.id}">Open course</a>
-      ${erm.integrated(course) ? `<a class="small-button" href="/dashboard/courses/${assignment.id}/learn/">${assignment.startedAt?"Resume ERM":"Start ERM"}</a>` : ""}
+      ${playerFor(course) ? `<a class="small-button" href="/dashboard/courses/${assignment.id}/learn/">${assignment.startedAt?"Resume":"Start"} ${playerFor(course).label}</a>` : ""}
       ${certificate ? `<a class="small-button" href="/certificates/${certificate.id}.pdf">Certificate</a>` : ""}
     </div>
   </article>`;
@@ -8572,16 +8577,16 @@ function studentCourseDetail(user, assignment) {
     user,
     course.title,
     `<section class="section">
-      <div class="section-heading${erm.integrated(course) ? " erm-heading" : ""}">
+      <div class="section-heading${playerFor(course) ? " erm-heading" : ""}">
         <div><span class="eyebrow">Course</span><h1>${escapeHtml(course.title)}</h1><p class="lead">${escapeHtml(course.fullDescription || course.shortDescription)}</p></div>
         <div class="course-detail-side">
           ${courseCoverHtml(course, "student-course-cover")}
           <div class="panel"><strong>${assignment.progressPercent}%</strong><p class="muted">progress</p></div>
         </div>
       </div>
-      ${assignment.status === "completed" && !hasCertificatePhoto(user) ? `<div class="photo-warning"><strong>The course has been completed successfully.</strong><br>To receive your certificate, upload a photo in your account.</div>` : ""}
+      ${assignment.status === "completed" && !certificate && !courseAutomaticallyIssuesCertificate(course) ? `<div class="notice">Course completed. Certificate issuance requires manual approval.</div>` : assignment.status === "completed" && !hasCertificatePhoto(user) ? `<div class="photo-warning"><strong>The course has been completed successfully.</strong><br>To receive your certificate, upload a photo in your account.</div>` : ""}
       ${certificate ? `<div class="notice"><strong>Certificate issued:</strong> ${escapeHtml(certificate.certificateNumber)} <a class="small-button primary" href="/certificates/${certificate.id}">Open certificate</a> <a class="small-button" href="/certificates/${certificate.id}.pdf">Download PDF</a></div>` : ""}
-      ${erm.integrated(course) ? erm.panel(assignment) : `<article class="panel stack">
+      ${playerFor(course) ? playerFor(course).panel(assignment) : `<article class="panel stack">
         <h2>Materials</h2>
         ${materials
           .map((material) => {
@@ -8604,7 +8609,7 @@ function studentCourseDetail(user, assignment) {
         <h2>Final test</h2>
         <p class="muted">Attempts used: ${attempts.length} of ${course.test.attemptsLimit + (assignment.extraTestAttempts ?? 0)}. Pass mark: ${course.test.passingPercent}%.</p>
         ${latestAttempt && course.test.showResultToUser ? `<div class="notice${testAttemptDisplayStatus(latestAttempt) === "expired" ? " danger" : ""}"><strong>Latest result:</strong> ${latestAttempt.scorePercent}% · attempt ${latestAttempt.attemptNumber} · ${testAttemptBadge(latestAttempt)}${testAttemptFailureExplanation(latestAttempt) ? `<br><strong>Reason:</strong> ${escapeHtml(testAttemptFailureExplanation(latestAttempt))}` : ""}</div>` : ""}
-        ${erm.integrated(course) ? erm.assessment(assignment, course.test, attempts, canTakeTest(assignment), escapeHtml) :
+        ${playerFor(course) ? playerFor(course).assessment(assignment, course.test, attempts, canTakeTest(assignment), escapeHtml) :
           canTakeTest(assignment) ? `<a class="button" href="/dashboard/tests/${assignment.id}">Take test</a>` : `<div class="notice">The test becomes available after the required materials are completed, or it has already been completed.</div>`}
       </article>
     </section>`
@@ -8638,9 +8643,9 @@ function studentTestPage(user, assignment) {
       ${timeLimitNotice}
       <form class="stack" method="post" action="/dashboard/tests/${assignment.id}" data-test-wizard${testDeadlineAt ? ` data-test-deadline-at="${testDeadlineAt}"` : ""}>
         <input type="hidden" name="assessmentPaperVersion" value="${assessmentPaperVersion(course.test)}" />
-        ${erm.integrated(course) ? `<input type="hidden" name="attemptStartedAt" value="${escapeHtml(assignment.activeTestStartedAt)}" />` : ""}
+        ${playerFor(course) ? `<input type="hidden" name="attemptStartedAt" value="${escapeHtml(assignment.activeTestStartedAt)}" />` : ""}
         <p class="muted" data-test-progress aria-live="polite"></p>
-        ${(erm.integrated(course) ? erm.paper(course, assignment) : course.test.questions.slice().sort((a,b) => a.sortOrder-b.sortOrder))
+        ${(playerFor(course) ? playerFor(course).paper(course, assignment) : course.test.questions.slice().sort((a,b) => a.sortOrder-b.sortOrder))
           .map(
             (question, index) => `<article class="panel stack test-step" data-test-step="${index}" ${index ? "hidden" : ""}>
               <h2>${escapeHtml(question.questionText)}</h2>
@@ -8769,6 +8774,7 @@ function studentCertificates(user) {
     (assignment) =>
       assignment.userId === user.id &&
       assignment.status === "completed" &&
+      courseAutomaticallyIssuesCertificate(courseById(assignment.courseId)) &&
       !activeCertificateForAssignment(assignment.id)
   );
   return studentShell(
@@ -8789,6 +8795,7 @@ function studentProfile(user) {
     (assignment) =>
       assignment.userId === user.id &&
       assignment.status === "completed" &&
+      courseAutomaticallyIssuesCertificate(courseById(assignment.courseId)) &&
       !activeCertificateForAssignment(assignment.id)
   );
   return studentShell(
@@ -8903,14 +8910,14 @@ async function handlePost(request, response, pathname, user) {
   if (lessonEvent) {
     const assignment = db.assignments.find(item => item.id === lessonEvent[1]);
     const course = assignment && courseById(assignment.courseId);
-    if (!erm.authorized(user, assignment, course)) return sendJson(response, { error: "Access denied" }, 403);
+    if (!playerFor(course)?.authorized(user, assignment, course)) return sendJson(response, { error: "Access denied" }, 403);
     let event;
     try { event = JSON.parse(form.get("event")); }
     catch { return sendJson(response, { error: "Invalid request" }, 400); }
     const next = structuredClone(assignment);
-    if (!erm.record(next, event)) return sendJson(response, { error: "Activity locked or incomplete" }, 409);
+    if (!playerFor(course).record(next, event)) return sendJson(response, { error: "Activity locked or incomplete" }, 409);
     recalculateAssignment(next);
-    const state = erm.view(next, attemptsFor(next.id), canTakeTest(next), course.test);
+    const state = playerFor(course).view(next, attemptsFor(next.id), canTakeTest(next), course.test);
     await saveLearningProgress(assignment, next);
     return sendJson(response, { state });
   }
@@ -10455,7 +10462,7 @@ async function handlePost(request, response, pathname, user) {
     const assignment = db.assignments.find((item) => item.id === form.get("assignmentId") && item.userId === student.id);
     const materialId = form.get("materialId")?.toString();
     const course = assignment ? courseById(assignment.courseId) : null;
-    if (erm.integrated(course)) return sendJson(response, { error: "Complete this activity in the course player" }, 403);
+    if (playerFor(course)) return sendJson(response, { error: "Complete this activity in the course player" }, 403);
     if (assignment && course && materialId && isMaterialUnlocked(course, assignment, materialId)) {
       if (!assignment.startedAt) assignment.startedAt = now();
       assignment.materialProgress[materialId] = {
@@ -10483,7 +10490,7 @@ async function handlePost(request, response, pathname, user) {
     const course = courseById(assignment.courseId);
     const questions = course.test.questions;
     const submittedPaperVersion = form.get("assessmentPaperVersion")?.toString() ?? "";
-    if (erm.integrated(course) && (!assignment.activeTestStartedAt || !submittedPaperVersion ||
+    if (playerFor(course) && (!assignment.activeTestStartedAt || !submittedPaperVersion ||
         form.get("attemptStartedAt") !== assignment.activeTestStartedAt)) {
       return send(response, studentShell(student, "Attempt closed", `<section class="section"><a class="button" href="/dashboard/courses/${assignment.id}">Return to course</a></section>`), 409);
     }
@@ -10535,13 +10542,15 @@ async function handlePost(request, response, pathname, user) {
     } else {
       assignment.status = "test_failed";
     }
-    queueAdminActivityNotification(
+    const preview = student.source?.purpose==="brm-review" && student.role==="student" &&
+      /^brm\.(qa|preview)\.[a-f0-9]{12}@example\.invalid$/.test(student.email) && playerFor(course)?.label==="BRM";
+    if (!preview) queueAdminActivityNotification(
       passed ? "course_test_passed" : "course_test_failed",
       `**Student:** ${displayUserName(student)}\n**Email:** ${student.email}\n**Course:** ${course.title}\n**Result:** ${passed ? "Passed - course completed" : "Not passed - course not completed"}\n**Score:** ${scorePercent}%\n**Passing score:** ${course.test.passingPercent}%\n**Attempt:** ${attempt.attemptNumber}${expired ? "\n**Reason:** Time limit expired" : ""}\n\nOpen student record: ${publicBaseUrl.replace(/\/$/, "")}/admin/users/${student.id}`,
       { assignment }
     );
     saveDb(db);
-    if (erm.integrated(course)) {
+    if (playerFor(course)) {
       await saveQueue;
       if (lastSaveError) throw lastSaveError;
     }
@@ -10740,9 +10749,9 @@ async function handleRequest(request, response) {
     if (lesson) {
       const assignment = db.assignments.find(item => item.id === lesson[1]);
       const course = assignment && courseById(assignment.courseId);
-      if (!erm.authorized(student, assignment, course)) return sendJson(response, { error: "Access denied" }, 403);
-      const state = erm.view(assignment, attemptsFor(assignment.id), canTakeTest(assignment), course.test);
-      return erm.serve(request, response, lesson[2], assignment, csrfTokenFor(student), state, send, sendJson);
+      if (!playerFor(course)?.authorized(student, assignment, course)) return sendJson(response, { error: "Access denied" }, 403);
+      const state = playerFor(course).view(assignment, attemptsFor(assignment.id), canTakeTest(assignment), course.test);
+      return playerFor(course).serve(request, response, lesson[2], assignment, csrfTokenFor(student), state, send, sendJson);
     }
     const assignmentMatch = pathname.match(/^\/dashboard\/courses\/([^/]+)$/);
     if (assignmentMatch) {

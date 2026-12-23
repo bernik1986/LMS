@@ -8,6 +8,7 @@ const eslintConfig = [
     ignores: [
       ".next/**",
       "data/erm/**",
+      "data/brm/**",
       "data/test-artifacts/**",
       "node_modules/**",
       "restore-points/**",
