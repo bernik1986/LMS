@@ -80,3 +80,30 @@ test("C08 import, 44 steps, 20/30 fail, 21/30 pass, existing template, manual ce
     assert.match((await get(preview.examUrl)).text,/Test unavailable/);
   } finally {await app.stop();}
 });
+
+test("C08 tolerates jitter at 2x without credit for seeks, pauses, jumps or duplicate playback",async()=>{
+  const {createProgress}=await import("../../scripts/learning-progress.mjs");
+  const steps=[{id:"sample",key:"sample",index:0,video:{seconds:240}}];
+  const {record,nextStep}=createProgress(steps,()=>true,"brm");
+  const a={},b={};
+  const send=(a,type,at,time)=>assert(record(a,{key:"sample",type,at},time));
+  send(a,"play",0,1000);
+  for(let i=1;i<=30;i++){
+    const lag=[0,1250,20,350,2400,50][i%6];
+    send(a,i===30?"pause":"tick",i*8,1000+i*4000+lag);
+  }
+  assert.equal(a.materialProgress.sample.viewPercent,100);
+  assert.equal(nextStep(a),1);
+  send(b,"play",0,1000);
+  send(b,"tick",8,5000);
+  send(b,"seek",216,5100);
+  send(b,"play",216,5200);
+  send(b,"pause",224,9200);
+  send(b,"tick",232,13200);
+  send(b,"play",0,14000);
+  send(b,"tick",8,18000);
+  send(b,"tick",216,22000);
+  send(b,"tick",240,80000);
+  assert.deepEqual(b.materialProgress.sample.ranges,[[0,8],[216,224]]);
+  assert.equal(nextStep(b),0);
+});

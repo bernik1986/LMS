@@ -7,20 +7,29 @@ function rangesWith(ranges, from, to) {
   }
   return merged;
 }
-function watch(previous, event, duration, now) {
+function watch(previous, event, duration, now, smoothTiming) {
   if (!["play","tick","pause","seek"].includes(event.type) ||
       !Number.isFinite(event.at) || event.at < 0 || event.at > duration + 2) return null;
   const at = Math.min(duration, Math.round(event.at*1000)/1000);
   let ranges = previous?.ranges ?? [];
   const elapsed = (now - previous?.seenAt)/1000;
-  // Only short intervals inside a continuous play session count. Replays never add duplicate time.
-  if (previous?.playing && ["tick","pause"].includes(event.type) && elapsed > 0 && elapsed <= 17 &&
-      at > previous.position && at - previous.position <= elapsed*2.08 + 0.3) {
-    ranges = rangesWith(ranges, previous.position, at);
+  // Delivery times vary. At 2x, one delayed POST can make the next interval
+  // look too short. Carry unused time only within the same continuous play.
+  // Never award a range for a seek, a large jump, or a gap longer than 17 s.
+  let carry = 0;
+  if (smoothTiming && event.type==="play" && !previous?.playing) carry=1.5;
+  if (previous?.playing && (["tick","pause"].includes(event.type) || (smoothTiming && event.type==="play")) &&
+      elapsed > 0 && elapsed <= 17 && at >= previous.position) {
+    const budget = smoothTiming ? 2*elapsed+(previous.carry??0) : elapsed*2.08+0.3;
+    const advance = at-previous.position;
+    if (advance <= budget + 0.001) {
+      if (advance>0) ranges = rangesWith(ranges, previous.position, at);
+      if (smoothTiming && event.type!=="pause") carry=Math.min(6, Math.max(0, budget-advance));
+    }
   }
   const watched = ranges.reduce((sum,[a,b]) => sum+b-a,0);
   const completed = previous?.status === "completed" || watched >= duration*.90;
-  return { ranges, position:at, seenAt:now, playing:event.type==="play" || (event.type==="tick" && !!previous?.playing),
+  return { ranges, ...(smoothTiming ? { carry } : {}), position:at, seenAt:now, playing:event.type==="play" || (event.type==="tick" && !!previous?.playing),
     viewPercent:Math.floor(100*watched/duration), status:completed?"completed":"in_progress" };
 }
 function activity(step, answers) {
@@ -60,7 +69,7 @@ export function createProgress(steps,integrated,scope) {
       return true;
     }
     const old=a.materialProgress?.[step.id];
-    const result=step.video ? watch(old,event,step.video.seconds,now) :
+    const result=step.video ? watch(old,event,step.video.seconds,now,scope==="brm") :
       (event.type===step.part && activity(step,event.answers));
     if (!result) return false;
     const when=new Date(now).toISOString();
