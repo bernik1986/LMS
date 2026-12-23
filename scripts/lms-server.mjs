@@ -10,10 +10,17 @@ import { PDFDocument as PdfLibDocument, rgb, StandardFonts } from "pdf-lib";
 import PDFDocument from "pdfkit";
 import sharp from "sharp";
 import { loadLocalEnv } from "./env.mjs";
-import { loadPrismaDb, maskedConnectionString, replacePrismaDb, resolveConnectionString, syncPrismaDb } from "./prisma-db.mjs";
+import { createPrismaClient, loadPrismaDb, maskedConnectionString, replacePrismaDb, resolveConnectionString, syncPrismaDb } from "./prisma-db.mjs";
 import { prepareAssessmentCorrection } from "./assessment-regrade.mjs";
 
+import { checkStudent, endCheck, muteCheckNotifications } from "./erm/acceptance.mjs";
+
 loadLocalEnv();
+
+// Business data and recordings are provisioned privately, outside the source archive.
+const erm = existsSync(new URL("../data/erm/course-data.js", import.meta.url))
+  ? await import("./erm/server.mjs")
+  : { integrated: () => false, authorized: () => false };
 
 const host = process.env.HOST ?? "127.0.0.1";
 const port = Number(process.env.PORT ?? 3000);
@@ -143,6 +150,12 @@ const productCss = `
 .course-prices-table .course-name-cell { font-weight: 850; color: var(--primary-strong); min-width: 220px; }
 .course-detail-side { display: grid; gap: 12px; width: 260px; min-width: 0; flex: 0 0 260px; }
 .course-detail-side .student-course-cover { width: 100%; aspect-ratio: 3 / 4; object-fit: contain; object-position: center; background: #fff; }
+.section-heading.erm-heading { align-items: center; }
+.erm-heading .course-detail-side { width: 152px; flex-basis: 152px; }
+.erm-heading .course-detail-side .panel { padding: 10px 15px; display:flex; gap:8px; align-items:center; }
+.erm-heading .course-detail-side .panel p { margin: 0; }
+.erm-heading h1 { overflow-wrap: anywhere; }
+@media (max-width: 700px) { .erm-heading .course-detail-side { width: 100%; flex-basis:auto; grid-template-columns: 78px 1fr; align-items:center; } }
 @media (max-width: 640px) { .course-detail-side { width: min(260px, 100%); flex-basis: auto; align-self: center; } }
 .course-public-hero { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(280px, 0.9fr); gap: 24px; align-items: start; }
 .course-public-cover { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: var(--radius); border: 1px solid var(--line); box-shadow: var(--shadow); }
@@ -808,6 +821,9 @@ function saveDb(data) {
 }
 
 let db = await loadDb();
+if (db.courses.some(c => c.id === "wp_course_3604" && c.lessons.some(l => l.source?.system === "merchant-erm") && !erm.integrated(c))) {
+  throw Error("The C33 database and ERM content package do not match");
+}
 persistedDb = cloneDb(db);
 
 export async function applyAssessmentCorrectionMaintenance(plan, { asOf, approvedManualAssignmentIds = [] } = {}) {
@@ -4530,6 +4546,8 @@ function recalculateAssignment(assignment) {
 
 function canTakeTest(assignment) {
   const course = courseById(assignment.courseId);
+  if (erm.integrated(course) && (course.status !== "active" || erm.nextStep(assignment) < 45 ||
+      assignment.status === "test_passed" || assignment.status === "completed")) return false;
   if (!course?.test || course.test.status !== "active" || !isTestValid(course.test)) return false;
   recalculateAssignment(assignment);
   const attempts = attemptsFor(assignment.id);
@@ -6156,7 +6174,7 @@ function adminStudentDetail(admin, student) {
               return `<tr>
                 <td>${escapeHtml(course?.title ?? "Course deleted")}</td>
                 <td>${badge(assignment.status)}</td>
-                <td>${assignment.progressPercent ?? 0}%</td>
+                <td>${assignment.progressPercent ?? 0}%${erm.integrated(course) ? erm.report(assignment, escapeHtml) : ""}</td>
                 <td>${attemptsFor(assignment.id).length} / ${(course?.test?.attemptsLimit ?? 0) + (assignment.extraTestAttempts ?? 0)}</td>
                 <td>${cert ? `<div class="table-actions"><a class="small-button primary" href="/certificates/${cert.id}">Open certificate</a><a class="small-button" href="/certificates/${cert.id}.pdf">PDF</a><span class="muted">${escapeHtml(cert.certificateNumber)}</span></div>` : `<span class="muted">No certificate</span>`}</td>
                 <td>${assignmentAdminActions(assignment, returnTo)}</td>
@@ -8517,6 +8535,7 @@ function courseCard(assignment) {
     <p class="muted">Progress: ${assignment.progressPercent}%</p>
     <div class="table-actions">
       <a class="small-button primary" href="/dashboard/courses/${assignment.id}">Open course</a>
+      ${erm.integrated(course) ? `<a class="small-button" href="/dashboard/courses/${assignment.id}/learn/">${assignment.startedAt?"Resume ERM":"Start ERM"}</a>` : ""}
       ${certificate ? `<a class="small-button" href="/certificates/${certificate.id}.pdf">Certificate</a>` : ""}
     </div>
   </article>`;
@@ -8554,7 +8573,7 @@ function studentCourseDetail(user, assignment) {
     user,
     course.title,
     `<section class="section">
-      <div class="section-heading">
+      <div class="section-heading${erm.integrated(course) ? " erm-heading" : ""}">
         <div><span class="eyebrow">Course</span><h1>${escapeHtml(course.title)}</h1><p class="lead">${escapeHtml(course.fullDescription || course.shortDescription)}</p></div>
         <div class="course-detail-side">
           ${courseCoverHtml(course, "student-course-cover")}
@@ -8563,7 +8582,7 @@ function studentCourseDetail(user, assignment) {
       </div>
       ${assignment.status === "completed" && !hasCertificatePhoto(user) ? `<div class="photo-warning"><strong>The course has been completed successfully.</strong><br>To receive your certificate, upload a photo in your account.</div>` : ""}
       ${certificate ? `<div class="notice"><strong>Certificate issued:</strong> ${escapeHtml(certificate.certificateNumber)} <a class="small-button primary" href="/certificates/${certificate.id}">Open certificate</a> <a class="small-button" href="/certificates/${certificate.id}.pdf">Download PDF</a></div>` : ""}
-      <article class="panel stack">
+      ${erm.integrated(course) ? erm.panel(assignment) : `<article class="panel stack">
         <h2>Materials</h2>
         ${materials
           .map((material) => {
@@ -8581,12 +8600,13 @@ function studentCourseDetail(user, assignment) {
             </div>`;
           })
           .join("")}
-      </article>
+      </article>`}
       <article id="test-result" class="panel stack">
         <h2>Final test</h2>
         <p class="muted">Attempts used: ${attempts.length} of ${course.test.attemptsLimit + (assignment.extraTestAttempts ?? 0)}. Pass mark: ${course.test.passingPercent}%.</p>
         ${latestAttempt && course.test.showResultToUser ? `<div class="notice${testAttemptDisplayStatus(latestAttempt) === "expired" ? " danger" : ""}"><strong>Latest result:</strong> ${latestAttempt.scorePercent}% · attempt ${latestAttempt.attemptNumber} · ${testAttemptBadge(latestAttempt)}${testAttemptFailureExplanation(latestAttempt) ? `<br><strong>Reason:</strong> ${escapeHtml(testAttemptFailureExplanation(latestAttempt))}` : ""}</div>` : ""}
-        ${canTakeTest(assignment) ? `<a class="button" href="/dashboard/tests/${assignment.id}">Take test</a>` : `<div class="notice">The test becomes available after the required materials are completed, or it has already been completed.</div>`}
+        ${erm.integrated(course) ? erm.assessment(assignment, course.test, attempts, canTakeTest(assignment), escapeHtml) :
+          canTakeTest(assignment) ? `<a class="button" href="/dashboard/tests/${assignment.id}">Take test</a>` : `<div class="notice">The test becomes available after the required materials are completed, or it has already been completed.</div>`}
       </article>
     </section>`
   );
@@ -8619,10 +8639,9 @@ function studentTestPage(user, assignment) {
       ${timeLimitNotice}
       <form class="stack" method="post" action="/dashboard/tests/${assignment.id}" data-test-wizard${testDeadlineAt ? ` data-test-deadline-at="${testDeadlineAt}"` : ""}>
         <input type="hidden" name="assessmentPaperVersion" value="${assessmentPaperVersion(course.test)}" />
+        ${erm.integrated(course) ? `<input type="hidden" name="attemptStartedAt" value="${escapeHtml(assignment.activeTestStartedAt)}" />` : ""}
         <p class="muted" data-test-progress aria-live="polite"></p>
-        ${course.test.questions
-          .slice()
-          .sort((a, b) => a.sortOrder - b.sortOrder)
+        ${(erm.integrated(course) ? erm.paper(course, assignment) : course.test.questions.slice().sort((a,b) => a.sortOrder-b.sortOrder))
           .map(
             (question, index) => `<article class="panel stack test-step" data-test-step="${index}" ${index ? "hidden" : ""}>
               <h2>${escapeHtml(question.questionText)}</h2>
@@ -8851,6 +8870,29 @@ function verifyCertificatePage(certificate) {
   return page("Certificate verification", null, body);
 }
 
+// A playing video posts a heartbeat every four seconds. Keep each write scoped to
+// the learner's assignment instead of serializing the entire LMS for each tick.
+let progressClient;
+async function saveLearningProgress(assignment, next) {
+  if (!usePrismaStorage) {
+    Object.assign(assignment, next);
+    saveDb(db);
+    return;
+  }
+  await saveQueue;
+  if (lastSaveError) throw lastSaveError;
+  const { materialProgress, status, progressPercent, startedAt, source } = next;
+  progressClient ??= createPrismaClient(databaseUrl);
+  await progressClient.courseAssignment.update({
+    where: { id: assignment.id, courseId: assignment.courseId, userId: assignment.userId },
+    data: { materialProgress, status, progressPercent, startedAt: startedAt ? new Date(startedAt) : null, ...(source ? { source } : {}) },
+    select: { id: true }
+  });
+  Object.assign(assignment, next);
+  const snapshot = persistedDb.assignments.find(item => item.id === assignment.id);
+  if (snapshot) Object.assign(snapshot, cloneDb(next));
+}
+
 async function handlePost(request, response, pathname, user) {
   const form = await parseBody(request);
   if (user && !csrfFormValid(user, form)) {
@@ -8858,6 +8900,21 @@ async function handlePost(request, response, pathname, user) {
     return;
   }
 
+  const lessonEvent = pathname.match(/^\/dashboard\/courses\/([^/]+)\/learn\/event$/);
+  if (lessonEvent) {
+    const assignment = db.assignments.find(item => item.id === lessonEvent[1]);
+    const course = assignment && courseById(assignment.courseId);
+    if (!erm.authorized(user, assignment, course)) return sendJson(response, { error: "Access denied" }, 403);
+    let event;
+    try { event = JSON.parse(form.get("event")); }
+    catch { return sendJson(response, { error: "Invalid request" }, 400); }
+    const next = structuredClone(assignment);
+    if (!erm.record(next, event)) return sendJson(response, { error: "Activity locked or incomplete" }, 409);
+    recalculateAssignment(next);
+    const state = erm.view(next, attemptsFor(next.id), canTakeTest(next), course.test);
+    await saveLearningProgress(assignment, next);
+    return sendJson(response, { state });
+  }
   if (pathname === "/manager/requests") {
     if (user?.role !== "manager") return send(response, "Access denied", 403);
     return submitTrainingRequest(user, form, response);
@@ -8921,9 +8978,21 @@ async function handlePost(request, response, pathname, user) {
   }
 
   if (pathname === "/logout") {
+    if (checkStudent(user)) {
+      endCheck(db, user);
+      csrfTokens.delete(user.id);
+    }
     const sessionId = getCookie(request, "sid");
     db.sessions = (db.sessions ?? []).filter((session) => session.tokenHash !== hashSecret(sessionId));
     saveDb(db);
+    if (checkStudent(user)) {
+      await saveQueue;
+      if (lastSaveError) throw lastSaveError;
+      if (user.photoUrl?.startsWith("/uploads/" + user.id + "-") &&
+          /^\/uploads\/erm_check_[a-f0-9]{32}-\d+\.png$/.test(user.photoUrl)) {
+        deleteUploadFile(uploadPathFromPublicPath(user.photoUrl.slice("/uploads/".length)));
+      }
+    }
     response.writeHead(303, {
       Location: "/",
       "Set-Cookie": sessionCookie("", 0),
@@ -10399,6 +10468,7 @@ async function handlePost(request, response, pathname, user) {
     const assignment = db.assignments.find((item) => item.id === form.get("assignmentId") && item.userId === student.id);
     const materialId = form.get("materialId")?.toString();
     const course = assignment ? courseById(assignment.courseId) : null;
+    if (erm.integrated(course)) return sendJson(response, { error: "Complete this activity in the course player" }, 403);
     if (assignment && course && materialId && isMaterialUnlocked(course, assignment, materialId)) {
       if (!assignment.startedAt) assignment.startedAt = now();
       assignment.materialProgress[materialId] = {
@@ -10426,6 +10496,10 @@ async function handlePost(request, response, pathname, user) {
     const course = courseById(assignment.courseId);
     const questions = course.test.questions;
     const submittedPaperVersion = form.get("assessmentPaperVersion")?.toString() ?? "";
+    if (erm.integrated(course) && (!assignment.activeTestStartedAt || !submittedPaperVersion ||
+        form.get("attemptStartedAt") !== assignment.activeTestStartedAt)) {
+      return send(response, studentShell(student, "Attempt closed", `<section class="section"><a class="button" href="/dashboard/courses/${assignment.id}">Return to course</a></section>`), 409);
+    }
     if ((submittedPaperVersion || course.source?.assessmentCorrectionVersion) && submittedPaperVersion !== assessmentPaperVersion(course.test)) {
       send(response, studentShell(student, "Test updated", `<section class="section"><div class="notice">This test was updated while your page was open. No attempt has been used. Open the updated test to continue.</div><a class="button" href="/dashboard/tests/${assignment.id}">Open updated test</a></section>`), 409);
       return;
@@ -10479,7 +10553,12 @@ async function handlePost(request, response, pathname, user) {
       `**Student:** ${displayUserName(student)}\n**Email:** ${student.email}\n**Course:** ${course.title}\n**Result:** ${passed ? "Passed - course completed" : "Not passed - course not completed"}\n**Score:** ${scorePercent}%\n**Passing score:** ${course.test.passingPercent}%\n**Attempt:** ${attempt.attemptNumber}${expired ? "\n**Reason:** Time limit expired" : ""}\n\nOpen student record: ${publicBaseUrl.replace(/\/$/, "")}/admin/users/${student.id}`,
       { assignment }
     );
+    if (checkStudent(student)) muteCheckNotifications(db, student, assignment);
     saveDb(db);
+    if (erm.integrated(course)) {
+      await saveQueue;
+      if (lastSaveError) throw lastSaveError;
+    }
     redirect(response, `/dashboard/courses/${assignment.id}#test-result`);
     return;
   }
@@ -10671,6 +10750,14 @@ async function handleRequest(request, response) {
     if (pathname === "/dashboard/tests") return send(response, studentTests(student));
     if (pathname === "/dashboard/certificates") return send(response, studentCertificates(student));
     if (pathname === "/dashboard/profile") return send(response, studentProfile(student));
+    const lesson = pathname.match(/^\/dashboard\/courses\/([^/]+)\/learn\/(.*)$/);
+    if (lesson) {
+      const assignment = db.assignments.find(item => item.id === lesson[1]);
+      const course = assignment && courseById(assignment.courseId);
+      if (!erm.authorized(student, assignment, course)) return sendJson(response, { error: "Access denied" }, 403);
+      const state = erm.view(assignment, attemptsFor(assignment.id), canTakeTest(assignment), course.test);
+      return erm.serve(request, response, lesson[2], assignment, csrfTokenFor(student), state, send, sendJson);
+    }
     const assignmentMatch = pathname.match(/^\/dashboard\/courses\/([^/]+)$/);
     if (assignmentMatch) {
       const assignment = db.assignments.find((item) => item.id === assignmentMatch[1] && item.userId === student.id);
@@ -10687,6 +10774,7 @@ async function handleRequest(request, response) {
   if (verifyMatch) {
     const certificateNumberToVerify = decodeURIComponent(verifyMatch[1]).toUpperCase();
     const cert = certificateByNumber(certificateNumberToVerify);
+    if (cert && checkStudent(userById(cert.userId))) return send(response, verifyCertificatePage(null), 404);
     return send(response, verifyCertificatePage(cert), cert ? 200 : 404);
   }
 

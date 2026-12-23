@@ -7,6 +7,8 @@ const eslintConfig = [
   {
     ignores: [
       ".next/**",
+      "data/erm/**",
+      "data/test-artifacts/**",
       "node_modules/**",
       "restore-points/**",
       "backups/**",
@@ -15,6 +17,7 @@ const eslintConfig = [
     ]
   },
   js.configs.recommended,
+  { files: ["scripts/erm/course.js"], languageOptions: { globals: globals.browser } },
   ...tseslint.configs.recommended,
   {
     files: ["**/*.{ts,tsx}"],
